@@ -4,6 +4,8 @@ You are sent a coding exercise as a zip or a repository link. Before you unpack 
 
 It reads files. It never runs any of them.
 
+**Try it: <https://takehomeprojectchecker.vercel.app>**. Drop a zip on the page. If you have none at hand, *Code → Download ZIP* on any GitHub repository gives you one, and `npm run demo` in this repository builds two small ones made for the purpose.
+
 There are two ways to use it, built from the same code:
 
 - **A single HTML page.** Drop a zip on it. Nothing is uploaded; the page cannot make a network request at all.
@@ -381,3 +383,7 @@ To add a check: write it in `src/rules`, add it to `src/rules/index.ts`, add a p
 ## Reporting a bypass
 
 A project that runs something by itself without this tool reporting it is the most useful thing you can send. See [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE).
