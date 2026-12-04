@@ -42,6 +42,15 @@ writeFileSync(
     { name: `${HOSTILE}.json`, data: "{}" },
   ]),
 );
+const trickyZip = join(work, "tricky.zip");
+writeFileSync(
+  trickyZip,
+  makeZip([
+    { name: "proj/README.md", data: "# exercise\n" },
+    { name: "proj/../../.bashrc", data: "echo inert-fixture\n" },
+    { name: "proj/.yarnrc.yml", data: "[".repeat(1024 * 1024), deflate: true },
+  ]),
+);
 const notZip = join(work, "notes.txt");
 writeFileSync(notZip, "this is not a zip file\n");
 const hugeZip = join(work, "huge.zip");
@@ -81,19 +90,21 @@ const pickFile = async (path) => {
 try {
   await page.goto(page_url);
 
-  // 1. Sample zip through the file picker: six findings, timeline order.
+  // 1. Sample zip through the file picker: seven findings, timeline order.
   let text = await pickFile(sampleZip);
-  assert.match(text, /6 thing\(s\)/, text);
+  assert.match(text, /7 thing\(s\)/, text);
   const headings = await page.locator("#report h2").allTextContents();
   assert.deepEqual(headings, [
     "When you unpack it (1)",
     "When you open it in an editor (1)",
     "When you start an AI coding agent in it (1)",
-    "When any git command runs (2)",
+    "When any git command runs (3)",
     "When you install dependencies (1)",
   ]);
-  assert.equal(await page.locator("#report article.finding").count(), 6);
-  ok("sample zip: six findings in timeline order");
+  assert.equal(await page.locator("#report article.finding").count(), 7);
+  ok("sample zip: seven findings in timeline order");
+  assert.match((await page.locator("#about").textContent()) ?? "", /^Version \d+\.\d+\.\d+ · \d+ checks/);
+  ok("footer shows the version and the number of checks");
   if (screenshot) await page.screenshot({ path: screenshot, fullPage: true });
 
   // 1b. The same zip through a real drop event.
@@ -106,7 +117,7 @@ try {
   }, bytes);
   await page.dispatchEvent("#drop", "dragover", { dataTransfer: dt });
   await page.dispatchEvent("#drop", "drop", { dataTransfer: dt });
-  assert.match(await settled(), /6 thing\(s\)/);
+  assert.match(await settled(), /7 thing\(s\)/);
   ok("sample zip: drag and drop works");
 
   // 4. Not a zip, and a zip over the size limit: both give a clear message.
@@ -128,6 +139,14 @@ try {
   assert.equal(await page.locator("#report img, #report script, #status img").count(), 0);
   assert.deepEqual(dialogs, []);
   ok("hostile file name and command: rendered as text, nothing executed");
+
+  // 5b. Archives built to mislead an unpacker or stall a parser still get a report.
+  text = await pickFile(trickyZip);
+  assert.match(text, /thing\(s\)/, text);
+  const tricky = (await page.locator("#report").textContent()) ?? "";
+  assert.ok(tricky.includes("climbs out of the folder you unpack into"), "path traversal entry should be reported");
+  assert.ok(tricky.includes("Could not analyse this file"), "a file the parser refuses should be reported, not skipped");
+  ok("hostile archive (path traversal, parser bomb): reported within the time limit");
 
   // 6. Keyboard: the drop zone takes focus, and Enter / Space open the picker.
   await page.reload();

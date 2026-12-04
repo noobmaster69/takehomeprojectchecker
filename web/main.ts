@@ -1,11 +1,14 @@
 import { printable } from "../src/core/text.ts";
 import { TRIGGERS } from "../src/core/types.ts";
 import type { Finding } from "../src/core/types.ts";
-import { GATE, WHEN } from "../src/report/text.ts";
+import { gateLabel, WHEN } from "../src/report/text.ts";
 import type { CheckReply } from "./worker.ts";
 
 /** Filled in by scripts/build-web.mjs with the bundled worker code. */
 declare const WORKER_SOURCE: string;
+/** Filled in by scripts/build-web.mjs from package.json and the rule list. */
+declare const APP_VERSION: string;
+declare const CHECK_COUNT: number;
 
 const MAX_ZIP_BYTES = 512 * 1024 * 1024;
 const TIMEOUT_MS = 60_000;
@@ -73,9 +76,9 @@ function render(findings: Finding[], files: number): void {
       const head = el("h3", "");
       head.append(el("span", "sev", f.severity), document.createTextNode(" " + printable(f.title, 200)));
       card.append(head);
-      card.append(el("p", "where", `${printable(f.path)}${f.line ? ":" + f.line : ""} · ${GATE[f.gate]} · ${f.ruleId}`));
+      card.append(el("p", "where", `${printable(f.path)}${f.line ? ":" + f.line : ""} · ${gateLabel(f)} · ${f.ruleId}`));
       if (f.excerpt) card.append(el("pre", "", printable(f.excerpt, 300)));
-      card.append(el("p", "", f.why), el("p", "fix", f.fix));
+      card.append(el("p", "", printable(f.why, 900)), el("p", "fix", printable(f.fix, 500)));
       section.append(card);
     }
     report.append(section);
@@ -99,3 +102,5 @@ drop.addEventListener("keydown", (e) => {
   e.preventDefault();
   pick.click();
 });
+
+byId("about").textContent = `Version ${APP_VERSION} · ${CHECK_COUNT} checks · reads files, never runs them`;

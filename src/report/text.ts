@@ -20,6 +20,16 @@ export const GATE: Record<Gate, string> = {
   "opt-in": "runs only if you enabled a setting earlier",
 };
 
+/**
+ * How a finding comes to run, in words. Things the candidate would have to do
+ * by hand, and things listed only for information, do not "run without asking".
+ */
+export function gateLabel(f: Pick<Finding, "trigger" | "severity" | "gate">): string {
+  if (f.trigger === "manual") return "only if you do it yourself";
+  if (f.severity === "info") return "does not run by itself";
+  return GATE[f.gate];
+}
+
 const COLOR: Record<Severity, string> = {
   critical: "\x1b[1;31m",
   high: "\x1b[31m",
@@ -46,10 +56,11 @@ export function renderText(findings: Finding[], source: string, color: boolean):
     for (const f of group) {
       const where = f.line ? `${printable(f.path)}:${f.line}` : printable(f.path);
       out.push(`  ${paint(f.severity, f.severity.toUpperCase().padEnd(8))} ${printable(f.title, 200)}`);
-      out.push(`           ${where}  [${f.ruleId}, ${GATE[f.gate]}]`);
+      out.push(`           ${where}  [${f.ruleId}, ${gateLabel(f)}]`);
       if (f.excerpt) out.push(`           > ${printable(f.excerpt, 300)}`);
-      out.push(`           ${f.why}`);
-      out.push(`           Do: ${f.fix}`);
+      // Explanations sometimes quote a name from the project, so they are escaped too.
+      out.push(`           ${printable(f.why, 900)}`);
+      out.push(`           Do: ${printable(f.fix, 500)}`);
     }
   }
   out.push("", "This report lists what would run and when. It does not judge whether the code is safe to run.");
