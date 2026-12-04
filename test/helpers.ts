@@ -1,7 +1,7 @@
 import { deflateRawSync } from "node:zlib";
 import type { Entry, Tree } from "../src/core/types.ts";
 
-type FileSpec = string | { link: string } | { text: string; mode: number };
+type FileSpec = string | { link: string } | { text: string; mode: number } | { bytes: Uint8Array };
 
 /** Build an in-memory Tree from a map of path -> content. Directories are inferred. */
 export function memTree(files: Record<string, FileSpec>): Tree {
@@ -15,9 +15,9 @@ export function memTree(files: Record<string, FileSpec>): Tree {
     if (typeof spec === "object" && "link" in spec) {
       entries.push({ path, kind: "symlink", size: 0, linkTarget: spec.link });
     } else {
-      const bytes = enc.encode(typeof spec === "string" ? spec : spec.text);
+      const bytes = typeof spec === "object" && "bytes" in spec ? spec.bytes : enc.encode(typeof spec === "string" ? spec : spec.text);
       data.set(path, bytes);
-      entries.push({ path, kind: "file", size: bytes.length, mode: typeof spec === "string" ? 0o644 : spec.mode });
+      entries.push({ path, kind: "file", size: bytes.length, mode: typeof spec === "object" && "mode" in spec ? spec.mode : 0o644 });
     }
   }
   for (const d of dirs) entries.push({ path: d, kind: "dir", size: 0 });
@@ -95,6 +95,19 @@ export function makeZip(files: ZipSpec[]): Uint8Array {
   for (const c of all) {
     out.set(c, p);
     p += c.length;
+  }
+  return out;
+}
+
+/** Encode text as UTF-16 little-endian with a byte-order mark, as some Windows editors save it. */
+export function utf16(text: string): Uint8Array {
+  const out = new Uint8Array(2 + text.length * 2);
+  out[0] = 0xff;
+  out[1] = 0xfe;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    out[2 + i * 2] = c & 0xff;
+    out[3 + i * 2] = c >> 8;
   }
   return out;
 }
