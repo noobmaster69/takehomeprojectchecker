@@ -1,20 +1,9 @@
+import { suspicion } from "../core/commands.ts";
 import { hasSegment, named } from "../core/text.ts";
 import type { Rule, Severity } from "../core/types.ts";
 
 /** Scripts npm, yarn, pnpm and bun run by themselves during `install` in the project root. */
 const INSTALL_SCRIPTS = ["preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare"];
-
-/** Things that have no business in an install script. Each pattern is linear-time. */
-const SUSPICIOUS: [RegExp, string][] = [
-  [/\b(curl|wget|Invoke-WebRequest|iwr)\b/i, "downloads something"],
-  [/\b(node|bun|deno)\s+(-e|--eval|-p|--print)\b/, "runs inline JavaScript"],
-  [/\bpython3?\s+-c\b/, "runs inline Python"],
-  [/\|\s*(sh|bash|zsh|node|python3?)\b/, "pipes text into an interpreter"],
-  [/\b(base64|atob|eval|fromCharCode)\b/, "decodes or evaluates hidden text"],
-  [/\b(powershell|pwsh|cmd(\.exe)?\s+\/c|osascript)\b/i, "starts a system shell"],
-  [/(^|[\s"'=/])\.[A-Za-z0-9_-]+\/[^\s"']+\.(c?js|mjs|sh|py)\b/, "runs a file from a hidden folder"],
-  [/\bnohup\b|&\s*$|\bdisown\b|\bstart\s+\/b\b/i, "keeps running in the background"],
-];
 
 /** Common, boring install scripts. Still reported, at low severity. */
 const WELL_KNOWN = /^(husky( install)?|patch-package|lefthook install|simple-git-hooks|node-gyp rebuild|prisma generate|ngcc|nuxt prepare|is-ci \|\| husky( install)?|npx only-allow (pnpm|yarn|npm|bun))$/;
@@ -40,7 +29,7 @@ export const npmInstallScripts: Rule = {
       const cmd = scripts[name];
       if (typeof cmd !== "string" || cmd.trim() === "") continue;
 
-      const reasons = SUSPICIOUS.filter(([re]) => re.test(cmd)).map(([, label]) => label);
+      const reasons = suspicion(cmd);
       let severity: Severity = "medium";
       if (reasons.length > 0) severity = "critical";
       else if (WELL_KNOWN.test(cmd.trim())) severity = "low";
