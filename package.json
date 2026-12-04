@@ -22,6 +22,7 @@
     "build:cli": "node scripts/build-cli.mjs",
     "build": "npm run build:web && npm run build:cli",
     "sample": "node scripts/make-sample.mjs",
+    "demo": "node scripts/make-demo.mjs",
     "stress": "node scripts/stress.mjs",
     "fp": "node scripts/fp-run.mjs",
     "verify": "npm run typecheck && npm test"

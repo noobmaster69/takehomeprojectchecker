@@ -357,6 +357,7 @@ npm run verify
 | `npm test` | Unit tests, evasion tests, honest-project tests and the safety tests |
 | `npm run stress` | The hostile-input matrix at full size (1 MB per file) |
 | `npm run sample` | Builds the sample project and its zip in `sample/` |
+| `npm run demo` | Builds two archives to try the checker on, in `sample/`: a small project with one inert example of most things the checker reports, and the same project without them |
 | `npm run build` | Builds the page and the bundled command-line tool into `dist/` |
 | `node scripts/browser-check.mjs chromium` | Opens the built page in a browser, drops the sample on it, and checks the report and that no request was made |
 | `npm run fp` | The false-positive run over the repositories in `scripts/fp-repos.txt`, at the commits in `scripts/fp-lock.txt` |
