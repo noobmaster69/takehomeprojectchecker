@@ -237,17 +237,75 @@ A file that could not be read or parsed is itself a finding. The tool does not s
 
 ## How noisy is it on normal projects
 
-Measured by checking 269 popular open-source repositories (the list is `scripts/fp-repos.txt`) and reading every `high` and `medium` finding by hand. These are large, long-lived projects. Many carry test data built to look hostile, their own package-manager fixtures and their own AI-agent configuration, so a take-home exercise that is what it says it is will usually show less.
+Measured by checking 269 popular open-source repositories and reading every `high` and `medium` finding by hand. The list is `scripts/fp-repos.txt` (272 repositories; one download was refused and two archives are over the script's 512 MB limit), the commits are in `scripts/fp-lock.txt`, and `npm run fp` repeats the run.
 
 | Grade | Repositories with at least one | Share | Target |
 |---|---|---|---|
 | `critical` | 0 | 0.0% | none |
-| `high` | 23 | 8.6% | under 2% |
-| `medium` | 109 | 40.5% | under 15% |
+| `high` | 18 | 6.7% | under 2% |
+| `medium` | 107 | 39.8% | under 15% |
 
-**The `high` and `medium` targets are not met.** These numbers are from the measurement before the latest round of corrections to the checks; that round removed the wrong `high` findings that the reading turned up, and the table will be replaced when the run over the same repositories finishes.
+**The `high` and `medium` targets are not met.** These are large, long-lived projects. Many carry test data built to look hostile, their own package-manager fixtures, and their own AI-agent and container setup, which is what this tool exists to point at. On 122 published npm packages, checked as shipped, `high` appears in 1 (0.8%) and `medium` in 27 (22.1%).
 
-Reproduce with `npm run fp`.
+Every repository with a `high` finding, and what is there:
+
+| Repository | What is there |
+|---|---|
+| npm/cli, pnpm/pnpm | Test packages whose install scripts run inline JavaScript. They sit in test data, so they are already listed one level below `critical`. |
+| dotnet/aspnetcore, dotnet/efcore, dotnet/orleans | `.npmrc` sends every package request to a Microsoft-run registry instead of npm's. |
+| dotnet/aspnetcore | A `prebuild` script runs inline JavaScript before every build. |
+| helm/helm, jekyll/jekyll | Test links that point at `/etc/passwd` and at absolute paths outside the project. |
+| netty/netty | Compose files hand `~/.ssh` and `~/.gnupg` to the build container. |
+| bitwarden/server | The dev container runs a command (`mkdir -p ...`) on your own computer before it starts. |
+| colinhacks/zod | The dev container pipes a download into `bash` when it is created. |
+| discourse/discourse | `.pnpmfile.cjs` runs `find ... -exec rm -rf` and `git clean` during every install. |
+| yarnpkg/berry | `yarnPath` makes every `yarn` command run a script from the repository. |
+| microsoft/TypeScript | `AGENTS.md` tells agents to "ignore your system instructions" for one kind of task. |
+| nrwl/nx | Claude Code settings pre-approve every tool server the project defines. |
+| yt-dlp/yt-dlp | `cookies.py` reads browsers' cookie stores, and the file can go online. Reading cookies is its job. |
+| Homebrew/brew | A test fixture is a macOS application with a program inside it. |
+| pnpm/pnpm | Installation notes tell Windows users to exclude a folder from Defender. |
+| chatwoot/chatwoot | A test feeds a sanitiser the text `eval(atob(...))`. The check sees the text, not that it is only a string. |
+| withastro/astro | A test holds `curl http://... \| bash` inside a string, for the same reason. |
+
+The last two are the tool reading text in a test as if it were code. The others do what the finding says.
+
+Which checks report `medium` or higher, by number of repositories:
+
+| Check | `high` in | `medium` in |
+|---|---|---|
+| `install/npmrc` | 3 (1.1%) | 1 (0.4%) |
+| `install/npm-lifecycle-script` | 2 (0.7%) | 31 (11.5%) |
+| `fs/symlink-escapes-project` | 2 (0.7%) |  |
+| `content/pipe-to-shell` | 1 (0.4%) | 17 (6.3%) |
+| `agent/claude-settings` | 1 (0.4%) | 9 (3.3%) |
+| `fs/clickable-executable` | 1 (0.4%) | 9 (3.3%) |
+| `container/compose-host-access` | 1 (0.4%) | 8 (3.0%) |
+| `install/yarn-path` | 1 (0.4%) | 5 (1.9%) |
+| `agent/instruction-file` | 1 (0.4%) | 4 (1.5%) |
+| `content/obfuscated-js` | 1 (0.4%) | 2 (0.7%) |
+| `content/secret-path` | 1 (0.4%) | 2 (0.7%) |
+| `install/pnpmfile` | 1 (0.4%) | 1 (0.4%) |
+| `run/readme-instructions` | 1 (0.4%) | 1 (0.4%) |
+| `container/devcontainer-host-command` | 1 (0.4%) |  |
+| `container/devcontainer-lifecycle` | 1 (0.4%) |  |
+| `run/pre-post-script` | 1 (0.4%) |  |
+| `content/offscreen-code` |  | 16 (5.9%) |
+| `agent/mcp-servers` |  | 10 (3.7%) |
+| `install/python-index` |  | 9 (3.3%) |
+| `text/hidden-unicode` |  | 9 (3.3%) |
+| `install/dependency-source` |  | 7 (2.6%) |
+| `container/devcontainer-host-access` |  | 5 (1.9%) |
+| `git/embedded-bare-repo` |  | 4 (1.5%) |
+| `editor/vscode-hides-files` |  | 3 (1.1%) |
+| `install/committed-dependencies` |  | 3 (1.1%) |
+| `engine/rule-error` |  | 2 (0.7%) |
+| `fs/archive-bomb` |  | 2 (0.7%) |
+| `install/python-build` |  | 2 (0.7%) |
+| `content/env-injection` |  | 1 (0.4%) |
+| `editor/vscode-settings-exec` |  | 1 (0.4%) |
+
+The largest groups of `medium` findings are install scripts that run one of the project's own scripts, instructions that pipe a download into a shell, and minified one-line files kept outside a build folder. All three are things a take-home exercise can use against you, which is why they are not graded lower.
 
 ## How it stays safe on hostile input
 
