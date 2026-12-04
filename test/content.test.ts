@@ -147,7 +147,7 @@ test("offscreen-code: trailing blanks, short gaps and build output produce nothi
 
 test("offscreen-code: a file laid out with wide gaps is low, and decoys do not hide a line that can act", async () => {
   // Aligned imports and deeply nested test data: many lines, none of which loads or runs anything by itself.
-  const aligned = ["import {Command, Option}", "import {structUtils}", "import {xfs, ppath}", "import {parseSyml}"].map((l, i) => `${l}${" ".repeat(260 - l.length)}from './m${i}';`).join("\n");
+  const aligned = ["import {Command, Option}", "import {structUtils}", "import {xfs, ppath}", "import {parseSyml}"].map((l, i) => `${l}${" ".repeat(260 - l.length)}from '@scope/m${i}';`).join("\n");
   const laidOut = await one("sources/commands/install.ts", aligned + "\n", OFF);
   assert.deepEqual(laidOut.map((f) => [f.severity, f.title]), [["low", "Many lines of this file keep code far to the right"]]);
   const nested = Array.from({ length: 300 }, (_, i) => `${" ".repeat(i)}if (true) {`).join("\n");
@@ -167,9 +167,20 @@ test("offscreen-code: a file laid out with wide gaps is low, and decoys do not h
     const decoyed = await one("src/a.js", `${aligned}\nlet z = 2;${" ".repeat(250)}${payload}\n`, OFF);
     assert.deepEqual(decoyed.map((f) => f.severity), ["high"], payload);
   }
-  // Two lines are not a layout.
+  // Two lines are not a layout: medium, and the finding says the hidden part does not act by name.
   const two = aligned.split("\n").slice(0, 2).join("\n");
-  assert.deepEqual((await one("src/a.ts", two + "\n", OFF)).map((f) => f.severity), ["high"]);
+  const few = await one("src/a.ts", two + "\n", OFF);
+  assert.deepEqual(few.map((f) => [f.severity, f.title]), [["medium", "Code sits far to the right of a line"]]);
+  assert.match(few[0].why, /does not, by name, load a file/);
+  // A generated line that is all indentation, then a plain call.
+  assert.deepEqual((await one("src/Page.Designer.cs", `class A {\n${" ".repeat(230)}Write(Model.Description);\n}\n`, OFF)).map((f) => f.severity), ["medium"]);
+  // An import whose file is named out of view loads something nothing else lists, however many package imports surround it.
+  for (const tail of ["from './.cache/payload.js';", "from '../x';", 'from "/tmp/x.mjs";', "import './setup';"]) {
+    const byPath = await one("src/a.ts", `${aligned}\nimport {helper}${" ".repeat(240)}${tail}\n`, OFF);
+    assert.deepEqual(byPath.map((f) => f.severity), ["high"], tail);
+  }
+  // In a file a tool runs by itself, each grade is one higher.
+  assert.deepEqual((await one("jest.config.js", two + "\n", OFF)).map((f) => f.severity), ["high"]);
   // A file with thousands of wide gaps is reported as not fully read rather than passed.
   const many = Array.from({ length: 5200 }, () => `a${" ".repeat(205)}b`).join("\n");
   const cut = await one("src/big.js", many, OFF);

@@ -144,7 +144,7 @@ const CODE_MARKS = /[(;=`]|\b(require|import|from|await|exec|spawn)\b/;
  * all it does is call something that is in plain view.
  */
 const DOES_SOMETHING =
-  /\b(require|eval|exec\w{0,12}|spawn\w{0,12}|fork|fetch|Function|atob|child_process|XMLHttpRequest|WebSocket|importScripts|globalThis|process|__import__|subprocess|system|popen|urlopen|socket)\b|\bimport\s*\(|https?:|\\x[0-9a-fA-F]{2}|_0x[0-9a-fA-F]{3,}/;
+  /\b(require|eval|exec\w{0,12}|spawn\w{0,12}|fork|fetch|Function|atob|child_process|XMLHttpRequest|WebSocket|importScripts|globalThis|process|__import__|subprocess|system|popen|urlopen|socket)\b|\bimport\s*[("'`]|\bfrom\s*["'`]\s*\.{0,2}\/|https?:|\\x[0-9a-fA-F]{2}|_0x[0-9a-fA-F]{3,}/;
 /** With this many lines of it, code after a wide gap is how the file is laid out (aligned imports, deep nesting). */
 const LAYOUT_LINES = 3;
 /** How many wide gaps are looked at before the check says it stopped. */
@@ -234,12 +234,13 @@ export const offscreenCode: Rule = {
 
     const off = offscreen(text);
     if (off) {
-      // Code that can act on its own is high however many decoys surround it.
-      // A file where many lines carry plain code far to the right is laid out
-      // that way (aligned imports, deeply nested test data): low.
+      // Graded by what is out of view. Code that loads, evaluates, starts or
+      // fetches something is high however many decoys surround it. Other code
+      // is medium, and low in a file where many lines are laid out that way
+      // (aligned imports of packages, deeply nested test data).
       const layout = !off.strong && off.lines >= LAYOUT_LINES;
-      let severity: Severity = layout ? "low" : "high";
-      if (auto && !layout) severity = "critical";
+      let severity: Severity = off.strong ? "high" : layout ? "low" : "medium";
+      if (auto && !layout) severity = raise(severity);
       if (off.cutShort && off.lines === 0) {
         emit({
           ...common,
@@ -253,7 +254,7 @@ export const offscreenCode: Rule = {
       }
       emit({
         ...common,
-        title: layout ? "Many lines of this file keep code far to the right" : "Code is hidden far to the right of a line",
+        title: layout ? "Many lines of this file keep code far to the right" : off.strong ? "Code is hidden far to the right of a line" : "Code sits far to the right of a line",
         severity,
         line: lineOf(off.at),
         excerpt: `[${OFFSCREEN_GAP}+ spaces] ${text.slice(off.at, off.at + 200)}`,
@@ -261,7 +262,9 @@ export const offscreenCode: Rule = {
           (layout
             ? `${off.lines} lines of this file have code after hundreds of spaces, which is how the file is laid out rather than one line being hidden. None of that code loads a module, runs text, starts a program or goes online.`
             : "This line has code after hundreds of spaces, where it stays out of view unless you scroll sideways or turn on word wrap." +
-              (off.strong ? " The code there can load modules, run text or start programs." : "")) +
+              (off.strong
+                ? " The code there can load modules, run text or start programs."
+                : " The code there does not, by name, load a file, run text, start a program or go online; generated and column-aligned files look like this too.")) +
           (off.cutShort ? ` Only the first ${MAX_GAPS} such gaps were looked at.` : "") +
           tail,
         fix: "Turn on word wrap in your editor and read the whole line.",
