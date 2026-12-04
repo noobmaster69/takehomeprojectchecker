@@ -1,6 +1,15 @@
 // What a container definition can reach on the computer that runs it.
 // Shared by the dev container and compose checks.
+import { resolveInside } from "./tree.ts";
 import type { Severity } from "./types.ts";
+
+/** Where a container file sits, so that "../.." in it can be followed on paper. */
+export interface Place {
+  /** Path of the file that holds the mount. */
+  path: string;
+  /** The project's top folder inside the tree ("" when the tree is the project). */
+  root: string;
+}
 
 const HOME_PREFIXES = ["~", "$home", "${home}", "${localenv:home}", "${localenv:userprofile}", "${env:home}", "$userprofile", "%userprofile%", "${userprofile}"];
 const SECRET_FOLDERS: [string, string][] = [
@@ -23,12 +32,19 @@ const SECRET_FOLDERS: [string, string][] = [
   ["/appdata", "your application data, browser profiles included"],
 ];
 
-/** If a container is given this place on your computer, say what that hands over. */
-export function sensitiveHostPath(source: string): string | undefined {
+const OUTSIDE = "a folder outside the project";
+const SOCKET = "the Docker control socket, which is enough to take over your whole computer";
+
+/**
+ * If a container is given this place on your computer, say what that hands over.
+ * With `place`, a relative path is followed from the file that names it: ".."
+ * in `.devcontainer/compose.yaml` is the project folder itself, not its parent.
+ */
+export function sensitiveHostPath(source: string, place?: Place): string | undefined {
   const s = source.trim().replace(/\\/g, "/").toLowerCase();
   if (s === "") return undefined;
   if (s.endsWith("docker.sock") || s.endsWith("podman.sock") || s.endsWith("containerd.sock") || s.includes("docker_engine")) {
-    return "the Docker control socket, which is enough to take over your whole computer";
+    return SOCKET;
   }
   for (const [folder, what] of SECRET_FOLDERS) {
     if (s.includes(folder + "/") || s.endsWith(folder)) return what;
@@ -39,7 +55,14 @@ export function sensitiveHostPath(source: string): string | undefined {
   }
   if (/^\/(home|users)\/[^/]+\/?$/.test(s) || s === "/root" || s === "/home" || s === "/users") return "your whole home folder";
   if (s === "/etc" || s.startsWith("/etc/") || s === "/proc" || s === "/var/run" || s === "/run") return "a system folder of your computer";
-  if (s === ".." || s.startsWith("../") || s.includes("/../") || s.endsWith("/..")) return "a folder outside the project";
+  if (s === ".." || s.startsWith("../") || s.includes("/../") || s.endsWith("/..")) {
+    if (place && (s === ".." || s.startsWith("../") || s.startsWith("./"))) {
+      const resolved = resolveInside(place.path, source.trim());
+      const insideProject = resolved !== null && (place.root === "" || resolved === place.root || resolved.startsWith(place.root + "/"));
+      if (insideProject) return undefined;
+    }
+    return OUTSIDE;
+  }
   return undefined;
 }
 
@@ -108,8 +131,11 @@ export function runArgsAccess(args: unknown): Access[] {
   return out;
 }
 
+// Severities here follow how often honest projects do each thing (database
+// images that need privileged mode, proxies that read the Docker socket,
+// browsers that want shared memory). Handing over credentials is the rare one.
 export const privileged = (excerpt: string): Access => ({
-  severity: "high",
+  severity: "medium",
   title: "Container runs in privileged mode",
   excerpt,
   why: "A privileged container can reach your computer's devices and disks; getting out of it is trivial.",
@@ -117,8 +143,8 @@ export const privileged = (excerpt: string): Access => ({
 
 export function hostNamespace(kind: string, excerpt: string): Access {
   return {
-    // Host networking is common in honest projects and gives the least away.
-    severity: kind === "network" || kind === "net" ? "medium" : "high",
+    // Shared memory is what browser test images ask for and gives the least away.
+    severity: kind === "ipc" ? "low" : "medium",
     title: `Container shares your computer's ${kind === "net" ? "network" : kind === "pid" ? "process list" : kind}`,
     excerpt,
     why: `The container ${NAMESPACES[kind] ?? "is not isolated from your computer in this respect"}.`,
@@ -129,19 +155,20 @@ export function capabilities(caps: unknown, excerpt?: string): Access[] {
   const broad = broadCapabilities(caps);
   if (broad.length === 0) return [];
   return [{
-    severity: "high",
+    // Part of what "privileged" grants, so never graded above it.
+    severity: "medium",
     title: "Container is given extra system powers",
     excerpt: excerpt ?? broad.join(", "),
     why: "These capabilities let code in the container change your computer's network or disks, or leave the container altogether.",
   }];
 }
 
-export function mount(spec: string, excerpt?: string): Access[] {
+export function mount(spec: string, excerpt?: string, place?: Place): Access[] {
   const source = mountSource(spec);
-  const what = source === undefined ? undefined : sensitiveHostPath(source);
+  const what = source === undefined ? undefined : sensitiveHostPath(source, place);
   if (what === undefined) return [];
   return [{
-    severity: what === "a folder outside the project" ? "medium" : "high",
+    severity: what === OUTSIDE || what === SOCKET || what === "a system folder of your computer" ? "medium" : "high",
     title: "Container is given a folder from your own computer",
     excerpt: excerpt ?? spec,
     why: `Code in the container can read ${what}.`,

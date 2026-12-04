@@ -12,6 +12,9 @@ type Json = Record<string, any>;
 
 const notDependency = (p: string): boolean => !hasSegment(p, "node_modules");
 const PUBLIC_NPM = new Set(["registry.npmjs.org", "registry.yarnpkg.com"]);
+const LOCAL = new Set(["localhost", "127.0.0.1", "[::1]"]);
+/** Shells that are already on the machine. Naming one changes how scripts are read, not what runs them. */
+const STANDARD_SHELL = /^(\/(usr\/)?(local\/)?bin\/)?(sh|bash|zsh|dash|pwsh|powershell|cmd)(\.exe)?$/i;
 
 /** Host of an address, lower-cased; undefined when it is not a plain http(s) address. */
 function hostOf(address: string): { host: string; secure: boolean } | undefined {
@@ -31,10 +34,12 @@ function registry(emit: Emit, path: string, line: number | undefined, setting: s
   const parsed = hostOf(value);
   if (parsed && PUBLIC_NPM.has(parsed.host) && parsed.secure) return;
   const where = parsed ? parsed.host : "an address this report could not read";
+  // A registry on your own machine serves only what you put there.
+  const local = parsed !== undefined && LOCAL.has(parsed.host);
   emit({
     ...install,
     title: scoped ? `Packages in one scope come from ${where}` : `Packages come from ${where}, not the public registry`,
-    severity: scoped ? "medium" : "high",
+    severity: local ? "low" : scoped ? "medium" : "high",
     path,
     line,
     excerpt: `${setting} = ${value}`,
@@ -42,7 +47,7 @@ function registry(emit: Emit, path: string, line: number | undefined, setting: s
       (scoped
         ? "Every package under that scope is downloaded from this server."
         : "Every dependency, including well-known ones, is downloaded from this server, which can serve different code under the same names.") +
-      (parsed && !parsed.secure ? " The address is plain http, so the downloads can also be changed in transit." : ""),
+      (local ? " It is an address on your own computer, so nothing is served unless something is running there." : parsed && !parsed.secure ? " The address is plain http, so the downloads can also be changed in transit." : ""),
     fix: "Check who runs that server before installing. To ignore the setting: `npm install --registry=https://registry.npmjs.org --ignore-scripts`.",
   });
 }
@@ -86,7 +91,10 @@ export const npmrc: Rule = {
 
       if (key === "registry") registry(emit, path, kv.line, kv.key, value, false);
       else if (key.endsWith(":registry")) registry(emit, path, kv.line, kv.key, value, true);
-      else if (key === "script-shell") report("Install scripts are run through a program the project chose", "high", "npm starts this program, instead of your normal shell, for every script it runs.");
+      else if (key === "script-shell") {
+        if (STANDARD_SHELL.test(value.trim())) report("Install scripts are run through a named shell", "low", "npm starts this shell, which is already on your computer, for every script it runs.");
+        else report("Install scripts are run through a program the project chose", "high", "npm starts this program, instead of your normal shell, for every script it runs.");
+      }
       else if (key === "git") report("npm is told to use a different git program", "high", "npm runs this program whenever a dependency comes from a git repository.");
       else if (key === "node-options") {
         if (nodeOptionsLoadFile(value)) report("npm makes Node.js load a file before every script", "high", "Every script npm starts loads this file first, or opens a debugging port others can use to run code.");
@@ -101,7 +109,7 @@ export const npmrc: Rule = {
 
 const YARN_RELEASE = /^(\.\/)?\.yarn\/releases\/yarn-[0-9][0-9A-Za-z.+-]{0,40}\.c?js$/;
 const YARN_PLUGIN = /^(\.\/)?\.yarn\/plugins\/(@yarnpkg\/)?plugin-[a-z0-9-]{1,60}\.c?js$/;
-export const YARN_PATTERNS: RegExp[] = [YARN_RELEASE, YARN_PLUGIN];
+export const YARN_PATTERNS: RegExp[] = [YARN_RELEASE, YARN_PLUGIN, STANDARD_SHELL];
 
 function yarnFile(file: FileCtx, emit: Emit, setting: "yarnPath" | "plugin", value: string, line?: number): boolean {
   const usual = (setting === "yarnPath" ? YARN_RELEASE : YARN_PLUGIN).test(value.replace(/\\/g, "/"));
@@ -109,7 +117,10 @@ function yarnFile(file: FileCtx, emit: Emit, setting: "yarnPath" | "plugin", val
   const stored = resolved === null ? undefined : file.tree.entries.find((e) => e.path.toLowerCase() === resolved.toLowerCase());
   // A real Yarn release is a bundle of well over a megabyte.
   const tooSmall = setting === "yarnPath" && stored !== undefined && stored.kind === "file" && stored.size < 200_000;
-  const severity: Severity = !usual ? "critical" : tooSmall ? "high" : "medium";
+  // Pinning Yarn this way is what `yarn set version` does in every Yarn 2+
+  // project: low. A plugin is the project's own code on every command: medium.
+  // Anything outside Yarn's own folders, or a "release" too small to be one, is high.
+  const severity: Severity = !usual || tooSmall ? "high" : setting === "yarnPath" ? "low" : "medium";
   return emit({
     ...install,
     title: setting === "yarnPath" ? "Every yarn command runs a file shipped in the project" : "Yarn loads a plugin shipped in the project",
@@ -157,7 +168,7 @@ export const yarnPath: Rule = {
   },
 };
 
-const SPAWNS = /\bchild_process\b|\bexec(Sync|File|FileSync)?\s*\(|\bspawn(Sync)?\s*\(/;
+const SPAWNS = /\bchild_process\b|\bexec(Sync|File|FileSync)\s*\(|\bspawn(Sync)?\s*\(/;
 const NETWORK = /\bhttps?\s*\.\s*(get|request)\b|\bfetch\s*\(|\bnet\s*\.\s*connect\b|require\s*\(\s*["'](node:)?(https?|net|dgram|tls)["']\s*\)/;
 export const PNPMFILE_PATTERNS: RegExp[] = [SPAWNS, NETWORK];
 
@@ -171,11 +182,16 @@ export const pnpmfile: Rule = {
     const reasons: string[] = [];
     if (SPAWNS.test(text)) reasons.push("starts other programs");
     if (NETWORK.test(text)) reasons.push("uses the network");
-    reasons.push(...obfuscationSigns(text).signs);
+    const hidden = obfuscationSigns(text).signs;
+    reasons.push(...hidden);
+    // An honest hook file rewrites a few dependency versions: medium. One that
+    // starts programs or goes online is doing another job: high. One written
+    // to be unreadable is critical.
+    const severity: Severity = hidden.length > 0 ? "critical" : reasons.length > 0 ? "high" : "medium";
     emit({
       ...install,
       title: "pnpm runs this file during every install",
-      severity: reasons.length > 0 ? "critical" : "high",
+      severity,
       path: file.entry.path,
       why:
         "pnpm loads this JavaScript file by itself on `pnpm install`, even with install scripts switched off" +
@@ -195,7 +211,12 @@ function sourceOf(path: string, name: string, spec: string, override: boolean): 
   if (GIT_SPEC.test(s) || SHORTHAND.test(s)) {
     return { severity: "medium", why: "It is fetched straight from a git repository instead of the registry, and the package manager runs that repository's own build scripts during install." };
   }
-  if (/^https?:\/\//i.test(s)) return { severity: "medium", why: "It is downloaded from a web address instead of the registry, so it is whatever that address serves." };
+  if (/^https?:\/\//i.test(s)) {
+    // The registry's own file, named by its full address: the same package under an alias.
+    const from = hostOf(s);
+    if (from && from.secure && PUBLIC_NPM.has(from.host)) return { severity: "low", why: "It is downloaded from the public registry by its full address, which is one way to install two versions of a package side by side." };
+    return { severity: "medium", why: "It is downloaded from a web address instead of the registry, so it is whatever that address serves." };
+  }
   // npm also reads a bare path ("../lib", "./vendor/x") as a local folder.
   const local = /^(file|link|portal):(.*)$/i.exec(s) ?? /^()(\.{1,2}[\\/].*|~?[\\/].*)$/.exec(s);
   if (local) {
@@ -302,7 +323,7 @@ export const committedDependencies: TreeRule = {
         emit({
           ...install,
           title: "A copy of Yarn is shipped in the project",
-          severity: "medium",
+          severity: "low",
           path: e.path,
           excerpt: `${Math.ceil(e.size / 1024)} kB`,
           why: "If the project's Yarn settings point at this file, every yarn command runs it instead of the Yarn installed on your computer.",

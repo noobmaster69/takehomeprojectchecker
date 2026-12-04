@@ -1,5 +1,6 @@
 import { capabilities, hostNamespace, mount, privileged, type Access } from "../core/containers.ts";
 import { isDependencyFolder } from "../core/files.ts";
+import { rootOf } from "../core/place.ts";
 import { base, lineCounter } from "../core/text.ts";
 import type { Rule } from "../core/types.ts";
 import { readYaml } from "../core/yaml.ts";
@@ -21,6 +22,8 @@ export const composeHostAccess: Rule = {
     const services = doc.services;
     if (!services || typeof services !== "object") return;
     const lineOf = lineCounter(text);
+    // Relative mounts are followed from this file's folder.
+    const place = { path: file.entry.path, root: rootOf(file.tree) };
 
     for (const [name, def] of Object.entries(services as Json)) {
       const s = def as Json | null;
@@ -33,9 +36,9 @@ export const composeHostAccess: Rule = {
       }
       found.push(...capabilities(s.cap_add));
       for (const v of Array.isArray(s.volumes) ? s.volumes : []) {
-        if (typeof v === "string") found.push(...mount(v));
+        if (typeof v === "string") found.push(...mount(v, undefined, place));
         else if (v && typeof v === "object" && typeof v.source === "string" && (v.type === undefined || v.type === "bind")) {
-          found.push(...mount(`type=bind,source=${v.source}`, `${v.source} -> ${v.target ?? "?"}`));
+          found.push(...mount(`type=bind,source=${v.source}`, `${v.source} -> ${v.target ?? "?"}`, place));
         }
       }
 

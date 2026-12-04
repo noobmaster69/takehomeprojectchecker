@@ -52,36 +52,42 @@ test("npmrc evasions: plain http to the public host, other spellings, quotes, ne
 test("yarn-path: graded by where the file is and how big it is", async () => {
   const big = { bytes: new Uint8Array(1_500_000) };
   const usual = of(await run({ ".yarnrc.yml": "yarnPath: .yarn/releases/yarn-4.5.0.cjs\n", ".yarn/releases/yarn-4.5.0.cjs": big }), "install/yarn-path");
-  assert.deepEqual(usual.map((f) => [f.severity, f.trigger, f.excerpt, f.line]), [["medium", "install", "yarnPath: .yarn/releases/yarn-4.5.0.cjs", 1]]);
+  // What `yarn set version` writes in every Yarn 2+ project: listed, at low.
+  assert.deepEqual(usual.map((f) => [f.severity, f.trigger, f.excerpt, f.line]), [["low", "install", "yarnPath: .yarn/releases/yarn-4.5.0.cjs", 1]]);
   const small = of(await run({ ".yarnrc.yml": "yarnPath: .yarn/releases/yarn-4.5.0.cjs\n", ".yarn/releases/yarn-4.5.0.cjs": "require('child_process')" }), "install/yarn-path");
   assert.equal(small[0].severity, "high");
   assert.match(small[0].why, /only 1 kB/);
   const odd = of(await run({ ".yarnrc.yml": "nodeLinker: node-modules\nyarnPath: scripts/y.js\n", "scripts/y.js": "x" }), "install/yarn-path");
-  assert.deepEqual(odd.map((f) => [f.severity, f.line]), [["critical", 2]]);
+  assert.deepEqual(odd.map((f) => [f.severity, f.line]), [["high", 2]]);
+  assert.match(odd[0].why, /not in the place Yarn itself puts such files/);
 });
 
 test("yarn-path: plugins, Yarn 1 files, and clean files", async () => {
   const plugins = "plugins:\n  - path: .yarn/plugins/@yarnpkg/plugin-typescript.cjs\n    spec: '@yarnpkg/plugin-typescript'\n  - ./tools/plugin.js\n";
-  assert.deepEqual(of(await run({ ".yarnrc.yml": plugins }), "install/yarn-path").map((f) => f.severity).sort(), ["critical", "medium"]);
-  assert.equal(of(await run({ ".yarnrc": 'yarn-path "./tools/yarn.js"\n' }), "install/yarn-path")[0].severity, "critical");
+  assert.deepEqual(of(await run({ ".yarnrc.yml": plugins }), "install/yarn-path").map((f) => f.severity).sort(), ["high", "medium"]);
+  assert.equal(of(await run({ ".yarnrc": 'yarn-path "./tools/yarn.js"\n' }), "install/yarn-path")[0].severity, "high");
   assert.deepEqual(of(await run({ ".yarnrc.yml": "nodeLinker: node-modules\nenableTelemetry: false\n", ".yarnrc": "save-prefix \"\"\n" }), "install/yarn-path"), []);
 });
 
 test("yarn-path evasion: the setting arrives through a YAML merge key", async () => {
   const text = "x: &a\n  yarnPath: tools/y.cjs\n<<: *a\n";
-  assert.equal(of(await run({ ".yarnrc.yml": text }), "install/yarn-path")[0].severity, "critical");
+  assert.equal(of(await run({ ".yarnrc.yml": text }), "install/yarn-path")[0].severity, "high");
 });
 
 // --- install/pnpmfile -----------------------------------------------------------
 
-test("pnpmfile: present is high; spawning, network or obfuscation make it critical", async () => {
+test("pnpmfile: present is medium; spawning or network make it high; obfuscation makes it critical", async () => {
   const honest = "module.exports = { hooks: { readPackage(pkg) { if (pkg.name === 'a') pkg.dependencies.b = '^2'; return pkg; } } };\n";
-  assert.deepEqual(of(await run({ ".pnpmfile.cjs": honest }), "install/pnpmfile").map((f) => [f.severity, f.trigger]), [["high", "install"]]);
+  assert.deepEqual(of(await run({ ".pnpmfile.cjs": honest }), "install/pnpmfile").map((f) => [f.severity, f.trigger]), [["medium", "install"]]);
+  // Reading a version with a regular expression is not starting a program.
+  const regex = "const m = /^(\\d+)/.exec(version);\nmodule.exports = { hooks: { readPackage: (pkg) => pkg } };\n";
+  assert.equal(of(await run({ ".pnpmfile.cjs": regex }), "install/pnpmfile")[0].severity, "medium");
   const spawns = "const { execSync } = require('child_process');\nexecSync('echo inert-fixture');\nmodule.exports = {};\n";
   const fs = of(await run({ "pnpmfile.js": spawns }), "install/pnpmfile");
-  assert.equal(fs[0].severity, "critical");
+  assert.equal(fs[0].severity, "high");
   assert.match(fs[0].why, /starts other programs/);
-  assert.equal(of(await run({ "pkg/.PNPMFILE.CJS": "fetch('https://x.example.invalid')" }), "install/pnpmfile")[0].severity, "critical");
+  assert.equal(of(await run({ "pkg/.PNPMFILE.CJS": "fetch('https://x.example.invalid')" }), "install/pnpmfile")[0].severity, "high");
+  assert.equal(of(await run({ ".pnpmfile.cjs": 'module.exports = eval(atob("e30="));' }), "install/pnpmfile")[0].severity, "critical");
   assert.deepEqual(of(await run({ "node_modules/a/.pnpmfile.cjs": spawns, "docs/pnpmfile.md": "x" }), "install/pnpmfile"), []);
 });
 
@@ -124,7 +130,7 @@ test("committed-dependencies: node_modules, shadowed tools, virtual environments
     }),
     "install/committed-dependencies",
   );
-  assert.deepEqual(fs.map((f) => [f.severity, f.path]).sort(), [["high", "web/node_modules"], ["medium", ".venv"], ["medium", ".yarn/releases/yarn-4.5.0.cjs"], ["medium", "node_modules"]]);
+  assert.deepEqual(fs.map((f) => [f.severity, f.path]).sort(), [["high", "web/node_modules"], ["low", ".yarn/releases/yarn-4.5.0.cjs"], ["medium", ".venv"], ["medium", "node_modules"]]);
   assert.match(fs.find((f) => f.path === "web/node_modules")!.excerpt!, /git, node/);
   assert.deepEqual(of(await run({ "src/a.js": "x", "docs/node_modules.md": "x", "releases/notes.md": "x" }), "install/committed-dependencies"), []);
 });
@@ -146,11 +152,23 @@ test("pre-post-script: scripts that ride along with the one you ask for", async 
 
 test("python-build: setup.py, and a build backend inside the project", async () => {
   const plain = of(await run({ "setup.py": "from setuptools import setup\nsetup(name='x')\n" }), "install/python-build");
-  assert.deepEqual(plain.map((f) => [f.severity, f.trigger]), [["medium", "install"]]);
+  // Nearly every older Python project has one that only calls setup(): low.
+  assert.deepEqual(plain.map((f) => [f.severity, f.trigger]), [["low", "install"]]);
+  // A dependency named "requests" and reading the version with exec() are not network or decoding.
+  const usual = "from setuptools import setup\nexec(open('pkg/_version.py').read())\nsetup(name='x', install_requires=['requests>=2', 'urllib3', 'httpx'])\n";
+  assert.equal(of(await run({ "setup.py": usual }), "install/python-build")[0].severity, "low");
+  // Starting programs or going online is worth reading: medium. Both, or running decoded text: high.
   const net = of(await run({ "pkg/setup.py": "import urllib.request\nfrom setuptools import setup\nurllib.request.urlopen('https://x.example.invalid')\nsetup()\n" }), "install/python-build");
-  assert.equal(net[0].severity, "high");
+  assert.equal(net[0].severity, "medium");
+  assert.match(net[0].why, /uses the network/);
+  const proc = of(await run({ "setup.py": "import subprocess\nsubprocess.check_call(['cmake', '.'])\n" }), "install/python-build");
+  assert.equal(proc[0].severity, "medium");
+  const both = of(await run({ "setup.py": "import subprocess, requests\nopen('t', 'wb').write(requests.get(u).content)\nsubprocess.run(['./t'])\n" }), "install/python-build");
+  assert.equal(both[0].severity, "high");
   const dec = of(await run({ "Setup.py": "import subprocess, base64\nsubprocess.run(base64.b64decode('ZWNobw=='))\n" }), "install/python-build");
-  assert.match(dec[0].why, /decodes hidden text/);
+  assert.equal(dec[0].severity, "high");
+  assert.match(dec[0].why, /decodes text and runs it/);
+  assert.equal(of(await run({ "setup.py": "import base64\nexec(base64.b64decode('cGFzcw=='))\n" }), "install/python-build")[0].severity, "high");
   const backend = of(await run({ "pyproject.toml": '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["_build"]\n' }), "install/python-build");
   assert.deepEqual(backend.map((f) => f.severity), ["medium"]);
   assert.deepEqual(of(await run({ "pyproject.toml": '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n', "site-packages/x/setup.py": "x" }), "install/python-build"), []);
@@ -165,7 +183,17 @@ test("python-index: requirement files", async () => {
     "-i https://pypi.org/simple",
   ].join("\n");
   const fs = of(await run({ "requirements.txt": text }), "install/python-index");
-  assert.deepEqual(fs.map((f) => [f.line, f.severity]).sort(), [[3, "high"], [4, "low"], [5, "high"], [6, "medium"], [7, "medium"], [8, "medium"], [9, "medium"]]);
+  assert.deepEqual(fs.map((f) => [f.line, f.severity]).sort(), [[3, "medium"], [4, "low"], [5, "high"], [6, "medium"], [7, "medium"], [8, "medium"], [9, "medium"]]);
+  // Another index over https is medium; unencrypted or a bare IP address is high; the public index by full address is nothing.
+  const sev = async (line: string) => of(await run({ "requirements.txt": line + "\n" }), "install/python-index").map((f) => f.severity);
+  assert.deepEqual(await sev("--index-url http://pypi.example.invalid/simple"), ["high"]);
+  assert.deepEqual(await sev("--extra-index-url https://203.0.113.9/simple"), ["high"]);
+  assert.deepEqual(await sev("--find-links https://storage.example.invalid/wheels/index.html"), ["medium"]);
+  assert.deepEqual(await sev("--index-url http://localhost:8080/simple"), ["low"]);
+  assert.deepEqual(await sev("flask @ https://files.pythonhosted.org/packages/36/42/abc/flask-3.0.0-py3-none-any.whl"), []);
+  assert.deepEqual(await sev("https://files.pythonhosted.org/packages/36/42/abc/flask-3.0.0-py3-none-any.whl"), []);
+  assert.deepEqual(await sev("flask @ https://files.pythonhosted.org.example.invalid/packages/flask.whl"), ["medium"]);
+  assert.deepEqual(await sev("x @ git+https://x.example.invalid/y.git#egg=https://files.pythonhosted.org/packages/a.whl"), ["medium"]);
   assert.ok(fs.every((f) => f.trigger === "install"));
   for (const path of ["requirements-dev.txt", "requirements/prod.txt", "Requirements.TXT", "constraints.txt", "api/requirements.in"]) {
     assert.equal(of(await run({ [path]: "--index-url http://pypi.example.invalid/\n" }), "install/python-index").length, 1, path);
@@ -175,16 +203,16 @@ test("python-index: requirement files", async () => {
 
 test("python-index: pip.conf, Pipfile, uv.toml and pyproject.toml", async () => {
   const pip = of(await run({ "pip.conf": "[global]\nindex-url = https://pypi.example.invalid/simple\ntrusted-host = pypi.example.invalid\ntimeout = 60\n" }), "install/python-index");
-  assert.deepEqual(pip.map((f) => [f.line, f.severity]).sort(), [[2, "high"], [3, "high"]]);
+  assert.deepEqual(pip.map((f) => [f.line, f.severity]).sort(), [[2, "medium"], [3, "high"]]);
 
   const pipfile = '[[source]]\nurl = "https://pypi.org/simple"\nverify_ssl = true\nname = "pypi"\n\n[[source]]\nurl = "https://pypi.example.invalid/simple"\nverify_ssl = false\nname = "x"\n\n[packages]\nflask = "*"\ny = {git = "https://github.com/x/y.git"}\n';
-  assert.deepEqual(of(await run({ Pipfile: pipfile }), "install/python-index").map((f) => f.severity).sort(), ["high", "high", "medium"]);
+  assert.deepEqual(of(await run({ Pipfile: pipfile }), "install/python-index").map((f) => f.severity).sort(), ["high", "medium", "medium"]);
 
   const uv = 'extra-index-url = ["https://pypi.example.invalid/simple"]\nallow-insecure-host = ["pypi.example.invalid"]\n[[index]]\nurl = "https://download.pytorch.org/whl/cu121"\n';
-  assert.deepEqual(of(await run({ "uv.toml": uv }), "install/python-index").map((f) => f.severity).sort(), ["high", "high", "low"]);
+  assert.deepEqual(of(await run({ "uv.toml": uv }), "install/python-index").map((f) => f.severity).sort(), ["high", "low", "medium"]);
 
   const pyproject = '[project]\nname = "x"\ndependencies = ["flask>=3", "y @ git+https://github.com/x/y.git"]\n[project.optional-dependencies]\ndev = ["z @ https://x.example.invalid/z.whl"]\n[[tool.poetry.source]]\nname = "x"\nurl = "https://pypi.example.invalid/simple"\n[tool.uv.sources]\nw = { git = "https://github.com/x/w" }\n';
-  assert.deepEqual(of(await run({ "pyproject.toml": pyproject }), "install/python-index").map((f) => f.severity).sort(), ["high", "medium", "medium", "medium"]);
+  assert.deepEqual(of(await run({ "pyproject.toml": pyproject }), "install/python-index").map((f) => f.severity).sort(), ["medium", "medium", "medium", "medium"]);
 
   assert.deepEqual(await run({ "pyproject.toml": '[project]\nname = "x"\ndependencies = ["flask>=3"]\n[tool.ruff]\nline-length = 100\n', Pipfile: '[[source]]\nurl = "https://pypi.org/simple"\nverify_ssl = true\n[packages]\nflask = "*"\n' }), []);
 });
@@ -196,16 +224,24 @@ test("python: a pyproject.toml that does not parse is reported once", async () =
 
 // --- install/gradle-wrapper -----------------------------------------------------
 
-test("gradle-wrapper: only Gradle's own hosts over https pass", async () => {
+test("gradle-wrapper: only Gradle's own hosts over https pass; other sources are graded by how they are reached", async () => {
   const props = (url: string) => ({ "gradle/wrapper/gradle-wrapper.properties": `distributionBase=GRADLE_USER_HOME\ndistributionUrl=${url}\nzipStoreBase=GRADLE_USER_HOME\n` });
   assert.deepEqual(await run(props("https\\://services.gradle.org/distributions/gradle-8.10-bin.zip")), []);
   assert.deepEqual(await run(props("https://downloads.gradle.org/distributions/gradle-8.10-all.zip")), []);
-  for (const url of [
-    "https\\://gradle.example.invalid/gradle-8.10-bin.zip", "http\\://services.gradle.org/distributions/gradle-8.10-bin.zip", "https\\://services.gradle.org.example.invalid/x.zip",
-    "https\\://services.gradle.org@example.invalid/x.zip", "file\\:///tmp/gradle.zip", "../gradle.zip",
-  ]) {
+  const cases: [string, string][] = [
+    // Another server over https is what a company mirror looks like: high.
+    ["https\\://gradle.example.invalid/gradle-8.10-bin.zip", "high"], ["https\\://services.gradle.org.example.invalid/x.zip", "high"], ["https\\://services.gradle.org@example.invalid/x.zip", "high"],
+    // A file from the disk or from the project itself: high.
+    ["file\\:///tmp/gradle.zip", "high"], ["../gradle.zip", "high"],
+    // Unencrypted, or a bare IP address, is not how anyone honest serves a build tool: critical.
+    ["http\\://services.gradle.org/distributions/gradle-8.10-bin.zip", "critical"], ["https\\://203.0.113.5/gradle-8.10-bin.zip", "critical"], ["http\\://gradle.example.invalid/g.zip", "critical"],
+    // Public mirrors of Gradle's own downloads: listed, at low.
+    ["https\\://cache-redirector.jetbrains.com/services.gradle.org/distributions/gradle-8.10-bin.zip", "low"], ["https\\://mirrors.cloud.tencent.com/gradle/gradle-8.10-bin.zip", "low"],
+    ["https\\://cache-redirector.jetbrains.com.example.invalid/services.gradle.org/distributions/g.zip", "high"], ["https\\://cache-redirector.jetbrains.com/other/g.zip", "high"],
+  ];
+  for (const [url, severity] of cases) {
     const fs = of(await run(props(url)), "install/gradle-wrapper");
-    assert.deepEqual(fs.map((f) => [f.severity, f.trigger, f.line]), [["critical", "install", 2]], url);
+    assert.deepEqual(fs.map((f) => [f.severity, f.trigger, f.line]), [[severity, "install", 2]], url);
   }
 });
 

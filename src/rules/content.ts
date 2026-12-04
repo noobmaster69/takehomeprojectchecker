@@ -2,11 +2,12 @@
 // Every pattern here is run against one line cut to MAX_LINE characters, or is
 // a single linear pass; none is a "find X then anything then Y" pattern.
 import { parse as parseJsonc, type ParseError } from "jsonc-parser";
-import { fetchAndRun, listWords } from "../core/commands.ts";
+import { fetchAndRun, isCommentLine, listWords } from "../core/commands.ts";
 import { envRisk } from "../core/env.ts";
 import { autoRun, isBuildOutput, isCiConfig, isData, isDependencyFolder, isDoc, isDockerfile, isHtml, isJs, isSourceCode, lower, raise } from "../core/files.ts";
 import { parseDotenv } from "../core/keyvalue.ts";
-import { base, eachLine, eachPiece, lineCounter, named, printable, under } from "../core/text.ts";
+import { rootOf } from "../core/place.ts";
+import { base, dirOf, eachLine, eachPiece, lineCounter, named, printable, under } from "../core/text.ts";
 import type { Gate, Rule, Severity, Trigger } from "../core/types.ts";
 import { readYaml } from "../core/yaml.ts";
 
@@ -67,33 +68,41 @@ export const pipeToShell: Rule = {
     }
     // The worst line of each kind is kept; the report shows the worst overall.
     let concealed: Hit | undefined; // built so it cannot be read
+    let throwaway: Hit | undefined; // downloads from a paste site, shortener, tunnel, bare IP address or plain http
     let unknown: Hit | undefined; // downloads from an address that is not a well-known installer
     let wellKnown: Hit | undefined;
     let other: Hit | undefined; // inline AppleScript with nothing alarming in it
     let count = 0;
+    const prose = isDoc(path);
     eachLine(text, (line, lineNo) => {
+      // A commented-out line in a script does nothing; in prose "#" starts a heading.
+      if (!prose && isCommentLine(line)) return;
       const hit = fetchAndRun(line);
       if (!hit) return;
       count++;
       const h: Hit = { line, lineNo, what: hit.what, fetches: hit.fetches };
       if (hit.concealed) concealed ??= h;
       else if (!hit.fetches) other ??= h;
+      else if (hit.throwaway) throwaway ??= h;
       else if (hit.wellKnown) wellKnown ??= h;
       else unknown ??= h;
     });
-    const first: Hit | undefined = concealed ?? unknown ?? other ?? wellKnown;
+    const first: Hit | undefined = concealed ?? throwaway ?? unknown ?? other ?? wellKnown;
     if (!first) return;
 
     const auto = autoRun(path);
     const doc = isDoc(path);
     const docker = isDockerfile(path);
-    // A script or a README does nothing until you run it or paste from it, and
-    // honest ones fetch their own installers: medium. A file that tools load by
-    // themselves, or a line built so it cannot be read, is graded up.
+    // A script or the project's own instructions do nothing until you run or
+    // paste them, and honest ones fetch their own installers: medium. Reference
+    // pages deeper in the project quote such lines all the time: low. A line
+    // built so it cannot be read, a download from a throwaway address, or any
+    // of this in a file that tools load by themselves, is graded up.
+    const reference = doc && dirOf(path) !== rootOf(file.tree);
     let severity: Severity;
-    if (concealed) severity = auto ? "critical" : "high";
-    else if (unknown) severity = auto ? "critical" : docker ? "low" : "medium";
-    else if (other) severity = auto ? "high" : "medium";
+    if (concealed || throwaway) severity = auto ? "critical" : "high";
+    else if (unknown) severity = auto ? "critical" : docker || reference ? "low" : "medium";
+    else if (other) severity = auto ? "high" : reference ? "low" : "medium";
     else severity = "low";
     const trigger: Trigger = auto?.trigger ?? (doc ? "manual" : docker ? "container" : "run");
     emit({
@@ -110,7 +119,8 @@ export const pipeToShell: Rule = {
         (first === wellKnown
           ? "This line fetches a well-known installer and runs it without saving it first."
           : first.fetches && !concealed
-            ? `This line ${first.what}, so what runs is whatever that address serves at that moment, not anything in this project.`
+            ? `This line ${first.what}, so what runs is whatever that address serves at that moment, not anything in this project.` +
+              (first === throwaway ? " The address is a paste site, link shortener, tunnel, bare IP address or unencrypted link, which is not where a project keeps its installer." : "")
             : `This line ${first.what}.`) +
         (count > 1 ? ` ${count} lines in this file do this kind of thing.` : "") +
         (auto ? ` This file is ${auto.what}.` : docker ? " It runs while the container image is built." : ""),
@@ -126,18 +136,34 @@ export const pipeToShell: Rule = {
 const OFFSCREEN_GAP = 200;
 const LONG_LINE = 5000;
 
-/** Index of the first non-blank character that follows a run of 200+ blanks on one line, or -1. */
+/** Punctuation that code has and an aligned comment, table border or marker does not. */
+const CODE_MARKS = /[(;=`]|\b(require|import|from|await|exec|spawn)\b/;
+/** A file with this many wide gaps is laid out in columns, not hiding one line. */
+const COLUMN_LAYOUT = 3;
+
+/**
+ * Index of code that follows a run of 200+ blanks on one line, or -1.
+ * Text after the gap must read as code, and the file must not be one that uses
+ * wide gaps as a layout (aligned imports, deep nesting in parser test data).
+ */
 function offscreenAt(text: string): number {
   let run = 0;
+  let found = -1;
+  let gaps = 0;
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
     if (c === 32 || c === 9) run++;
     else {
-      if (run >= OFFSCREEN_GAP && c !== 10 && c !== 13) return i;
+      if (run >= OFFSCREEN_GAP && c !== 10 && c !== 13) {
+        if (++gaps >= COLUMN_LAYOUT) return -1;
+        let end = text.indexOf("\n", i);
+        if (end < 0 || end > i + 400) end = Math.min(text.length, i + 400);
+        if (found < 0 && CODE_MARKS.test(text.slice(i, end))) found = i;
+      }
       run = 0;
     }
   }
-  return -1;
+  return found;
 }
 
 const CODE_WORDS = /\b(function|return|var|const|let|if|for|while|new|typeof)\b|=>/g;
@@ -226,23 +252,47 @@ const HEX_NAME = /_0x[0-9a-f]{3,}/gi;
 const EVALUATOR = /\b(eval|Function)\s*\(/g;
 // Decoding only: `.toString("base64")` encodes, and bundlers do that for source maps.
 const DECODER = /\batob\s*\(|\bfrom\s*\([^()\n]{0,200},\s*["'`]base64["'`]\s*\)|\bb64decode\b|fromCharCode|\bunescape\s*\(/;
-const BUILT_REQUIRE =
-  /\brequire\s*\(\s*(?:["'`][^"'`\n]{0,40}["'`]\s*\+\s*["'`]|\[[^\]\n]{0,200}\]\s*\.\s*join|atob\b|String\s*\.\s*fromCharCode|Buffer\s*\.\s*from|unescape\b)/;
+// eval("...") or Function("return this") with one plain string: the code is there to read.
+const PLAIN_ARGUMENT = /^\w+\s*\(\s*(?:"(?:[^"\\\n]|\\.){0,400}"|'(?:[^'\\\n]|\\.){0,400}')\s*\)/;
+// A module name split in two ("child_" + "process") hides which module is loaded.
+// It only counts when the pieces spell a module that runs programs, opens
+// connections or reads files: bundlers split harmless names ('u' + 'rl') on
+// purpose, and a path split in two ("./a" + "b.js") is a local file either way.
+const SPLIT_NAME = /\brequire\s*\(\s*(["'`])([^"'`\n]{0,40})\1\s*\+\s*(["'`])([^"'`\n]{0,40})\3/g;
+const LITERAL_JOIN = /\brequire\s*\(\s*\[\s*(?:["'`][^"'`\n]{0,40}["'`]\s*,?\s*){2,8}\]\s*\.\s*join/;
+const DECODED_NAME = /\brequire\s*\(\s*(?:atob\b|String\s*\.\s*fromCharCode|Buffer\s*\.\s*from|unescape\b)/;
+// Not "crypto" or "os": libraries that run in browsers too split those names to keep bundlers from pulling them in.
+const POWERFUL_MODULES = ["child_process", "fs", "fs/promises", "net", "http", "https", "http2", "dgram", "tls", "vm", "worker_threads", "cluster", "module", "inspector"];
+
+function assemblesModuleName(line: string): boolean {
+  if (LITERAL_JOIN.test(line) || DECODED_NAME.test(line)) return true;
+  let tries = 0;
+  for (const m of line.matchAll(SPLIT_NAME)) {
+    const joined = (m[2] + m[4]).replace(/^node:/, "");
+    if (joined.length >= 2 && POWERFUL_MODULES.some((name) => name.startsWith(joined) || (joined.startsWith(name) && joined.length === name.length))) return true;
+    if (++tries >= 20) break;
+  }
+  return false;
+}
+
 const BACKDOOR_REQUIRE = /\bprocess\s*\.\s*mainModule\s*\.\s*require\b|\bmodule\s*\.\s*constructor\s*\.\s*_load\b|\bglobalThis\s*\[\s*["'`]req/;
 const ESCAPED_TEXT = /(\\x[4-7][0-9a-fA-F]){8,}|(\\u00[4-7][0-9a-fA-F]){8,}/;
 
-export const OBFUSCATION_PATTERNS: RegExp[] = [HEX_NAME, EVALUATOR, DECODER, BUILT_REQUIRE, BACKDOOR_REQUIRE, ESCAPED_TEXT, CODE_WORDS];
+export const OBFUSCATION_PATTERNS: RegExp[] = [HEX_NAME, EVALUATOR, DECODER, PLAIN_ARGUMENT, BACKDOOR_REQUIRE, ESCAPED_TEXT, CODE_WORDS, CODE_MARKS, SPLIT_NAME, LITERAL_JOIN, DECODED_NAME];
 
 /**
  * Plain-word signs that JavaScript was written to be unreadable.
  * `strongOnly` leaves out the two signs that honest minified bundles also show.
  */
-export function obfuscationSigns(text: string, strongOnly = false): { signs: string[]; at: number } {
+export function obfuscationSigns(text: string, strongOnly = false): { signs: string[]; at: number; strong: boolean } {
   const signs: string[] = [];
   let at = -1;
-  const mark = (i: number, sign: string) => {
+  // A strong sign has no honest reason; a weak one is rare but turns up in libraries that dodge bundlers.
+  let strong = false;
+  const mark = (i: number, sign: string, isStrong = true) => {
     signs.push(sign);
-    if (at < 0) at = i;
+    if (at < 0 || (isStrong && !strong)) at = i;
+    strong ||= isStrong;
   };
 
   let names = 0;
@@ -257,6 +307,7 @@ export function obfuscationSigns(text: string, strongOnly = false): { signs: str
   let sites = 0;
   for (const m of strongOnly ? [] : text.matchAll(EVALUATOR)) {
     if (++sites > 2000) break;
+    if (PLAIN_ARGUMENT.test(text.slice(m.index, m.index + 500))) continue;
     if (DECODER.test(text.slice(Math.max(0, m.index - 300), m.index + 300))) {
       mark(m.index, "decodes hidden text and runs it as code");
       break;
@@ -266,17 +317,31 @@ export function obfuscationSigns(text: string, strongOnly = false): { signs: str
   // Bundlers write `require('u' + 'rl')` into their own output to keep other
   // bundlers from following it, so in build output only the other forms count.
   let built = -1;
+  let backdoor = -1;
   eachPiece(text, (line, lineNo) => {
-    if ((!strongOnly && BUILT_REQUIRE.test(line)) || BACKDOOR_REQUIRE.test(line)) {
-      built = lineNo;
-      return false;
-    }
+    if (built < 0 && !strongOnly && assemblesModuleName(line)) built = lineNo;
+    if (backdoor < 0 && BACKDOOR_REQUIRE.test(line)) backdoor = lineNo;
+    if ((built > 0 || strongOnly) && backdoor > 0) return false;
   });
   if (built > 0) mark(nthLineStart(text, built), "loads a module whose name is assembled at run time, so searching for the name finds nothing");
+  if (backdoor > 0) mark(nthLineStart(text, backdoor), "reaches the module loader by a back door that bundlers and searches do not see", false);
 
-  const escaped = strongOnly ? null : ESCAPED_TEXT.exec(text.length > 400_000 ? text.slice(0, 400_000) : text);
-  if (escaped) mark(escaped.index, "spells out text in escape codes instead of letters");
-  return { signs, at };
+  const escaped = strongOnly ? -1 : escapedText(text.length > 400_000 ? text.slice(0, 400_000) : text);
+  if (escaped >= 0) mark(escaped, "spells out text in escape codes instead of letters", false);
+  return { signs, at, strong };
+}
+
+/** Index of text spelled out in escape codes, or -1. A table of every byte in order is not text. */
+function escapedText(text: string): number {
+  const global = new RegExp(ESCAPED_TEXT.source, "g");
+  let tries = 0;
+  for (const m of text.matchAll(global)) {
+    const codes = m[0].split("\\").filter(Boolean).map((piece) => parseInt(piece.replace(/^(x|u00)/, ""), 16));
+    const counting = codes.every((code, i) => i === 0 || code === codes[i - 1] + 1);
+    if (!counting) return m.index;
+    if (++tries >= 50) break;
+  }
+  return -1;
 }
 
 function nthLineStart(text: string, lineNo: number): number {
@@ -298,13 +363,15 @@ export const obfuscatedJs: Rule = {
     const text = await file.text();
     // Minified bundles decode and evaluate text for honest reasons; in those only
     // the signs that minifiers never produce count.
-    const { signs, at } = obfuscationSigns(text, isBuildOutput(file.entry.path));
+    const { signs, at, strong } = obfuscationSigns(text, isBuildOutput(file.entry.path));
     if (signs.length === 0) return;
     const auto = autoRun(file.entry.path);
     const lineStart = text.lastIndexOf("\n", at) + 1;
+    let severity: Severity = strong || signs.length > 1 ? "high" : "medium";
+    if (auto) severity = raise(severity);
     emit({
-      title: "JavaScript file is written to be unreadable",
-      severity: auto ? "critical" : "high",
+      title: strong || signs.length > 1 ? "JavaScript file is written to be unreadable" : "JavaScript file hides part of what it does",
+      severity,
       trigger: auto?.trigger ?? "run",
       gate: auto?.gate ?? "none",
       path: file.entry.path,
@@ -318,27 +385,35 @@ export const obfuscatedJs: Rule = {
 
 // --- content/secret-path --------------------------------------------------------
 
-/** Files that only a program stealing logins or wallets has a reason to name. */
+/**
+ * Files that only a program collecting logins or wallets has a reason to name:
+ * the exact stores, not the folders around them (browser-testing tools name the
+ * folders all the time). Capitals matter where the real name has them.
+ */
 const STEALER: [RegExp, string][] = [
-  // These are exact file and folder names, so capitals matter: "login data" in a sentence is not one.
-  [/\bLogin Data\b|[\\/]Local Extension Settings\b|\bUser Data[\\/]+Default\b/, "your browser's saved logins and cookies"],
-  [/\blogins\.json\b|\bkey[34]\.db\b|\bcookies\.sqlite\b|Application Support[\\/]+(Google[\\/]+Chrome|BraveSoftware|Microsoft Edge)|\.config[\\/]+(google-chrome|BraveSoftware|chromium)\b/i, "your browser's saved logins and cookies"],
+  [/\bLogin Data\b|[\\/]Local Extension Settings\b/, "your browser's saved logins and cookies"],
+  [/\blogins\.json\b|\bkey[34]\.db\b|\bcookies\.sqlite\b/i, "your browser's saved logins and cookies"],
   [/\bwallet\.dat\b|\bexodus\.wallet\b|[\\/]\.?electrum[\\/]+wallets\b|\.config[\\/]+solana[\\/]+id\.json|\bnkbihfbeogaeaoehlefnkodbefgpgknn\b|\bbfnaelmomeimhlpmgjnjophhpkkoljpa\b|\bejbalbakoplchlghecdalmeeeajnimhm\b|\bfhbohimaelbohpjbbldcngcnapndodjp\b|\bhnfanknocfeofbddgcijnmhnfnkdnaad\b|\bibnejdfjmmkpcnlpebklmnkoeoihofec\b|\begjidjbpglichdcondbcbdnbeeppgdph\b|\baholpfdialjgjfhomihkjbmgjidlcdno\b|\bbhhhlbepdkbapadjdnnojkbgioiodbic\b/i, "cryptocurrency wallet files or wallet browser extensions"],
-  [/\blogin\.keychain\b|\bkeychain-db\b|Library[\\/]+Keychains\b|\bsecurity\s+(find-generic-password|find-internet-password|dump-keychain)\b/i, "your macOS keychain"],
-  [/\.(bash|zsh)_history\b|\.zhistory\b|\bConsoleHost_history\b/i, "your shell history"],
+  [/\bsecurity\s+(find-generic-password|find-internet-password|dump-keychain)\b/, "the passwords in your macOS keychain"],
 ];
 
-/** Places credentials live. Honest deploy scripts and docs mention them too. */
+/** Places credentials live. Honest deploy scripts, tools and docs mention them too. */
 const CREDENTIALS: [RegExp, string][] = [
   [/(^|[\\/"'`\s~=(])\.ssh[\\/]|\bid_(rsa|ed25519|ecdsa|dsa)\b/, "your SSH keys"],
   [/\.aws[\\/]+credentials\b|\.config[\\/]+gcloud\b|\.azure[\\/]+(accessTokens|msal_token_cache)\b|\.kube[\\/]+config\b/, "your cloud credentials"],
   [/(^|[\\/"'`\s~=(])\.(gnupg|netrc|git-credentials|pypirc)\b|\.docker[\\/]+config\.json\b/, "your saved passwords and signing keys"],
+  [/\bUser Data[\\/]+Default\b|Application Support[\\/]+(Google[\\/]+Chrome|BraveSoftware|Microsoft Edge)|\.config[\\/]+(google-chrome|BraveSoftware|chromium)\b/, "your browser profile"],
+  [/\blogin\.keychain\b|\bkeychain-db\b|Library[\\/]+Keychains\b/, "your macOS keychain"],
+  [/\.(bash|zsh)_history\b|\.zhistory\b|\bConsoleHost_history\b/, "your shell history"],
 ];
+
+/** Ways a program sends data somewhere. With a login store named in the same file, that is the whole of a stealer. */
+const SENDS = /\b(fetch|axios|XMLHttpRequest|WebSocket|sendBeacon|urlopen|urllib|requests\s*\.\s*(post|put)|https?\s*\.\s*(request|get|post)|net\s*\.\s*(connect|createConnection)|socket\s*\.\s*(connect|send)|Invoke-WebRequest|Invoke-RestMethod|curl|wget|nc|ncat|FormData|nodemailer|smtplib|discord|telegram)\b/;
 
 /** TypeScript declaration files describe code; nothing in them runs. */
 const TYPE_DECLARATIONS = /\.d\.[cm]?ts$/i;
 
-export const SECRET_PATTERNS: RegExp[] = [...STEALER, ...CREDENTIALS, [TYPE_DECLARATIONS, ""] as [RegExp, string]].map(([re]) => re);
+export const SECRET_PATTERNS: RegExp[] = [...STEALER, ...CREDENTIALS, [TYPE_DECLARATIONS, ""] as [RegExp, string], [SENDS, ""] as [RegExp, string]].map(([re]) => re);
 
 export interface SecretHit {
   kind: "stealer" | "credentials";
@@ -364,7 +439,9 @@ export const secretPath: Rule = {
     const text = await file.text();
     let first: { line: string; lineNo: number; hit: SecretHit } | undefined;
     const whats = new Set<string>();
+    let sends = false;
     eachLine(text, (line, lineNo) => {
+      sends ||= SENDS.test(line);
       const hit = secretIn(line);
       if (!hit) return;
       whats.add(hit.what);
@@ -374,25 +451,37 @@ export const secretPath: Rule = {
 
     const path = file.entry.path;
     const auto = autoRun(path);
-    const doc = isDoc(path) || isHtml(path);
-    // Browser stores, wallets and keychains: high wherever they appear.
-    // Key and credential folders: medium in code, low in prose that only
-    // describes them and in data files, which do not run.
-    let severity: Severity = first.hit.kind === "stealer" ? "high" : doc || isData(path) || TYPE_DECLARATIONS.test(path) ? "low" : "medium";
+    // Prose, data and type declarations describe; they do not run.
+    const inert = isDoc(path) || isHtml(path) || isData(path) || TYPE_DECLARATIONS.test(path);
+    const stealer = first.hit.kind === "stealer";
+    // A login store or wallet named in code is medium, and high when the same
+    // file can also send data out. Key and credential folders are named by
+    // honest deploy scripts and tools everywhere: low.
+    let severity: Severity = inert ? "low" : stealer ? (sends ? "high" : "medium") : "low";
     if (auto) severity = raise(severity);
+    // A file that tools load by themselves, names your keys and can send data out has all three parts.
+    if (auto && sends && !inert && !stealer) severity = "high";
     emit({
       title: `File refers to ${first.hit.what}`,
       severity,
-      trigger: auto?.trigger ?? (doc ? "manual" : "run"),
+      trigger: auto?.trigger ?? (isDoc(path) ? "manual" : "run"),
       gate: auto?.gate ?? "none",
       path,
       line: first.lineNo,
       excerpt: first.line.trim(),
       why:
         `This file names the place where ${listWords([...whats])} are kept` +
-        (first.hit.kind === "stealer" ? ", which a coding exercise has no reason to touch." : doc ? "." : ". Code that reads from there can copy them.") +
+        (inert
+          ? "."
+          : stealer
+            ? sends
+              ? ", and the same file can send data over the network. A coding exercise has no reason to do both."
+              : ", which a coding exercise has no reason to touch."
+            : auto && sends
+              ? ", and the same file can send data over the network."
+              : ". Code that reads from there can copy them.") +
         (auto ? ` This file is ${auto.what}.` : ""),
-      fix: doc ? "Check what the instructions want you to do with those files." : "Read what the file does with that path before running anything.",
+      fix: inert ? "Check what the instructions want you to do with those files." : "Read what the file does with that path before running anything.",
     });
   },
 };

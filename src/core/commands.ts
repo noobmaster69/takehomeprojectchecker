@@ -35,6 +35,9 @@ const isSegmentChar = (c: number): boolean =>
  * Written as a scan, not a pattern: the obvious pattern backtracks quadratically
  * on input like ".a/.a/.a/..." and a 250 kB install script would stall the checker.
  */
+/** Dot-folders where projects keep their tooling scripts in the open. */
+const TOOL_FOLDERS = [".github", ".husky", ".config", ".yarn", ".storybook", ".circleci", ".changeset"];
+
 export function runsHiddenFile(cmd: string, ownFolders: readonly string[] = []): boolean {
   for (const tok of cmd.split(/[\s"']+/)) {
     let last = -1;
@@ -43,7 +46,8 @@ export function runsHiddenFile(cmd: string, ownFolders: readonly string[] = []):
       if (i > 0 && tok[i - 1] !== "/" && tok[i - 1] !== "=") continue;
       let j = i + 1;
       while (j < tok.length && isSegmentChar(tok.charCodeAt(j))) j++;
-      if (j > i + 1 && tok[j] === "/" && j + 1 < last && !ownFolders.includes(tok.slice(i, j).toLowerCase())) return true;
+      const folder = tok.slice(i, j).toLowerCase();
+      if (j > i + 1 && tok[j] === "/" && j + 1 < last && !ownFolders.includes(folder) && !TOOL_FOLDERS.includes(folder)) return true;
     }
   }
   return false;
@@ -93,8 +97,12 @@ export function listWords(items: string[]): string {
 const DOWNLOADER = /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b/gi;
 const PIPE_INTO =
   /\|\s*(?:sudo\s+(?:-[A-Za-z]+\s+)?)?(sh|bash|zsh|dash|ksh|fish|node|python[23]?|perl|ruby|php|iex|invoke-expression)\b/gi;
-const SUBSTITUTED = /(\$\(|<\(|`)\s*(curl|wget)\b/gi;
-const INTERPRETER = /\b(sh|bash|zsh|dash|ksh|eval|source|node|python[23]?|perl|ruby|iex)\b/i;
+// The download must have an argument: "`curl`" on its own is a word in a sentence.
+const SUBSTITUTED = /(\$\(|<\(|`)\s*(curl|wget)\s+[^\s`)]/gi;
+// Shell substitution is case-sensitive, and "Python" is also a word in a sentence.
+const INTERPRETER = /\b(sh|bash|zsh|dash|ksh|eval|source|node|python[23]?|perl|ruby|iex)\b/;
+// A line that is a comment in shell, Python, PowerShell, a Dockerfile or JavaScript.
+const COMMENT_LINE = /^\s*(#(?!!)|\/\/|REM\s)/;
 const PS_EVAL = /\b(iex|invoke-expression)\b/i;
 const PS_FETCH = /\b(downloadstring|downloadfile|downloaddata|iwr|irm|invoke-webrequest|invoke-restmethod|net\.webclient)\b/i;
 const PS_NAME = /\b(powershell|pwsh)(\.exe)?\b/i;
@@ -107,9 +115,10 @@ const DASH_E = /\s-e\s/g;
 const MARKDOWN_LINK = /\]\(https?:\/\/[^\s)]{1,300}\)/g;
 const WINDOWS_FETCH_AND_RUN = /\bmshta(\.exe)?\s+["']?(https?:|javascript:|vbscript:)|\bcertutil(\.exe)?\s+-urlcache\b|\bbitsadmin(\.exe)?\s+\/transfer\b/i;
 const URL = /https?:\/\/[^\s"'`<>)|\\]+/gi;
+const IP_LITERAL = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-f:.]{2,45}\])$/i;
 
 export const PIPE_PATTERNS: RegExp[] = [
-  DOWNLOADER, PIPE_INTO, SUBSTITUTED, INTERPRETER, PS_EVAL, PS_FETCH, PS_NAME, PS_FLAG, OSASCRIPT, OSASCRIPT_REACH, OSASCRIPT_NOTIFY, DASH_E, MARKDOWN_LINK, WINDOWS_FETCH_AND_RUN, URL, GUARDED_REQUIRE,
+  DOWNLOADER, PIPE_INTO, SUBSTITUTED, INTERPRETER, COMMENT_LINE, IP_LITERAL, PS_EVAL, PS_FETCH, PS_NAME, PS_FLAG, OSASCRIPT, OSASCRIPT_REACH, OSASCRIPT_NOTIFY, DASH_E, MARKDOWN_LINK, WINDOWS_FETCH_AND_RUN, URL, GUARDED_REQUIRE,
 ];
 
 /**
@@ -130,6 +139,32 @@ const KNOWN_INSTALLERS: [host: string, pathPrefix?: string][] = [
   ["raw.githubusercontent.com", "/rbenv/rbenv-installer/"],
 ];
 
+/**
+ * Places an honest project does not serve its installer from: paste sites,
+ * link shorteners, tunnels to someone's laptop, chat attachments.
+ */
+const THROWAWAY_HOSTS = new Set([
+  "pastebin.com", "paste.ee", "hastebin.com", "ghostbin.com", "rentry.co", "termbin.com", "ix.io", "sprunge.us", "0x0.st", "transfer.sh", "file.io", "catbox.moe", "files.catbox.moe", "oshi.at",
+  "bit.ly", "tinyurl.com", "t.co", "is.gd", "rb.gy", "cutt.ly", "shorturl.at", "goo.gl",
+  "cdn.discordapp.com", "media.discordapp.net", "api.telegram.org", "dl.dropboxusercontent.com", "drive.google.com",
+]);
+const THROWAWAY_SUFFIXES = [".ngrok.io", ".ngrok-free.app", ".ngrok.app", ".trycloudflare.com", ".serveo.net", ".loca.lt", ".glitch.me", ".repl.co", ".replit.dev", ".workers.dev", ".pages.dev", ".onion"];
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "host.docker.internal"]);
+
+/** Is this address a sign that the sender did not want the download traced to them? */
+function isThrowaway(address: string): boolean {
+  let u: URL;
+  try {
+    u = new globalThis.URL(address);
+  } catch {
+    return false;
+  }
+  const host = u.hostname.toLowerCase();
+  if (LOCAL_HOSTS.has(host)) return false;
+  if (u.protocol === "http:" || IP_LITERAL.test(host)) return true;
+  return THROWAWAY_HOSTS.has(host) || THROWAWAY_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
 function isKnownInstaller(address: string): boolean {
   let u: URL;
   try {
@@ -141,6 +176,9 @@ function isKnownInstaller(address: string): boolean {
   const host = u.hostname.toLowerCase();
   return KNOWN_INSTALLERS.some(([h, prefix]) => host === h && (prefix === undefined || u.pathname.startsWith(prefix)));
 }
+
+/** Is this line a comment in a script? (In Markdown a leading "#" is a heading, so do not ask this about prose.) */
+export const isCommentLine = (line: string): boolean => COMMENT_LINE.test(line);
 
 export interface PipeHit {
   /** What the line does, in plain words, to finish "This line ...". */
@@ -155,6 +193,8 @@ export interface PipeHit {
   concealed: boolean;
   /** True when the line downloads what it runs (false for inline AppleScript and encoded commands). */
   fetches: boolean;
+  /** True when it downloads from a paste site, link shortener, tunnel, bare IP address or plain http. */
+  throwaway?: boolean;
 }
 
 /** Does this one line (already cut to a sane length) fetch something and run it? */
@@ -183,7 +223,7 @@ export function fetchAndRun(line: string): PipeHit | undefined {
   if (!what && PS_EVAL.test(line) && PS_FETCH.test(line)) what = "downloads something and runs it in PowerShell";
   if (what) {
     const addresses = [...line.replace(MARKDOWN_LINK, "] ").matchAll(URL)].map((m) => m[0]);
-    return { what, wellKnown: addresses.length > 0 && addresses.every(isKnownInstaller), concealed: false, fetches: true };
+    return { what, wellKnown: addresses.length > 0 && addresses.every(isKnownInstaller), concealed: false, fetches: true, throwaway: addresses.some(isThrowaway) };
   }
 
   if (PS_NAME.test(line)) {

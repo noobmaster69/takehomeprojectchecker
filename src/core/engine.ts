@@ -1,6 +1,8 @@
-import { decodeText } from "./text.ts";
+import { mentions, rootInstructions, rootOf, sideProject } from "./place.ts";
+import { base, decodeText } from "./text.ts";
+import { exists, resolveInside } from "./tree.ts";
 import { SEVERITIES, TRIGGERS } from "./types.ts";
-import type { Emit, FileCtx, Finding, Rule, Severity, Tree, TreeRule } from "./types.ts";
+import type { Emit, FileCtx, Finding, Rule, Severity, Tree, TreeRule, Trigger } from "./types.ts";
 
 /** Config files are small. Anything larger is read only up to this many bytes. */
 export const MAX_READ_BYTES = 2 * 1024 * 1024;
@@ -86,6 +88,28 @@ export async function scan(
     // content hide under another name. Never follow it: report it instead.
     if (entry.kind !== "file") {
       if (!isConfigPath) continue;
+      // A link to a file in the project that the same checks read under its
+      // own name hides nothing: say it is a link and move on.
+      const target = entry.kind === "symlink" && entry.linkTarget !== undefined ? resolveInside(entry.path, entry.linkTarget) : null;
+      const real = target === null || !exists(tree, target) ? undefined : tree.entries.find((e) => e.kind === "file" && e.path.toLowerCase() === target.toLowerCase());
+      // The file must also be graded as if it sat where the link is: a link at
+      // the top of the project to a file kept among test data would otherwise
+      // borrow the lower grade that test data gets.
+      const samePlace = real !== undefined && sideProject(real.path, rootOf(tree)) === sideProject(entry.path, rootOf(tree));
+      if (real && samePlace && base(real.path).toLowerCase() === base(entry.path).toLowerCase() && matching.every((r) => r.match(real.path, real))) {
+        record({
+          ruleId: "fs/special-file-at-config-path",
+          title: "Config file is a link to another one in the project",
+          severity: "low",
+          trigger: "unpack",
+          gate: "none",
+          path: entry.path,
+          excerpt: `-> ${entry.linkTarget}`,
+          why: "Tools that read this path get the file it points to. That file is checked under its own name; the link itself was not followed.",
+          fix: "Nothing to do if the findings for the file it points to are clear.",
+        });
+        continue;
+      }
       record({
         ruleId: "fs/special-file-at-config-path",
         title: "Config path is not a regular file",
@@ -174,7 +198,31 @@ export async function scan(
     }
   }
 
+  await gradeByPlace(tree, findings);
   return sort(limit(findings, dropped, options.maxPerRule ?? 25));
+}
+
+/** Moments at which a tool reads its settings from the folder it is started in. */
+const PLACE_BOUND: ReadonlySet<Trigger> = new Set<Trigger>(["enter", "open-editor", "open-agent", "git", "install", "container"]);
+
+/**
+ * A settings file inside test data, an example or a template takes effect only
+ * if you work inside that sub-folder. Such findings are listed one level lower
+ * and say so, unless the project's own instructions send you into that folder.
+ */
+async function gradeByPlace(tree: Tree, findings: Finding[]): Promise<void> {
+  const root = rootOf(tree);
+  let instructions: string | undefined;
+  for (const f of findings) {
+    if (rank(f.severity) < rank("medium")) continue;
+    if (!PLACE_BOUND.has(f.trigger) && f.ruleId !== "engine/rule-error") continue;
+    const dir = sideProject(f.path, root);
+    if (dir === undefined) continue;
+    instructions ??= await rootInstructions(tree, root);
+    if (mentions(instructions, dir)) continue;
+    f.severity = SEVERITIES[rank(f.severity) - 1];
+    f.why += ` It sits in “${dir}”, which looks like test data or an example, so it takes effect only if you work inside that folder. That is why it is listed one level lower.`;
+  }
 }
 
 function sort(findings: Finding[]): Finding[] {

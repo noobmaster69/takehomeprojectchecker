@@ -1,5 +1,6 @@
 // Python install-time checks (guide section 9.6).
 import { parse as parseToml } from "smol-toml";
+import { listWords } from "../core/commands.ts";
 import { parseIni } from "../core/keyvalue.ts";
 import { base, hasSegment, named } from "../core/text.ts";
 import type { Emit, Rule, Severity } from "../core/types.ts";
@@ -9,10 +10,12 @@ type Json = Record<string, any>;
 const notInstalled = (p: string): boolean => !hasSegment(p, "node_modules") && !hasSegment(p, "site-packages");
 const install = { trigger: "install", gate: "none" } as const;
 
-const NETWORK = /\b(urllib|urlopen|requests|httpx|socket|http\.client|ftplib)\b/;
+// Uses, not mentions: "requests>=2.0" in a dependency list is not a network call.
+const NETWORK = /\b(urlopen|urlretrieve)\s*\(|\b(requests|httpx)\s*\.\s*(get|post|put|request|Session)\s*\(|\bsocket\s*\.\s*(socket|create_connection)\s*\(|\bhttp\.client\b|\bftplib\b|^[ \t]{0,40}(import|from)[ \t]{1,8}(urllib|requests|httpx|socket|aiohttp)\b/m;
 const PROCESS = /\b(subprocess|os\.system|os\.popen|pty\.spawn)\b/;
-const DECODE = /\b(base64|b64decode|marshal\.loads|zlib\.decompress|codecs\.decode)\b/;
-export const SETUP_PATTERNS: RegExp[] = [NETWORK, PROCESS, DECODE];
+const DECODE = /\b(b64decode|a85decode|marshal\.loads|zlib\.decompress|codecs\.decode|bytes\.fromhex)\b/;
+const RUNS_TEXT = /\b(exec|eval)\s*\(|\b__import__\s*\(/;
+export const SETUP_PATTERNS: RegExp[] = [NETWORK, PROCESS, DECODE, RUNS_TEXT];
 
 export const pythonBuild: Rule = {
   id: "install/python-build",
@@ -24,15 +27,23 @@ export const pythonBuild: Rule = {
     const path = file.entry.path;
     if (named(path, "setup.py")) {
       const sample = text.slice(0, 400_000);
+      const network = NETWORK.test(sample);
+      const process = PROCESS.test(sample);
+      const decodes = DECODE.test(sample) && (process || RUNS_TEXT.test(sample));
       const reasons: string[] = [];
-      if (NETWORK.test(sample)) reasons.push("uses the network");
-      if (PROCESS.test(sample) && DECODE.test(sample)) reasons.push("starts other programs and decodes hidden text");
+      if (network) reasons.push("uses the network");
+      if (process) reasons.push("starts other programs");
+      if (decodes) reasons.push("decodes text and runs it");
+      // Nearly every older Python project has a setup.py that only calls setup():
+      // low. One that starts programs or goes online is worth reading: medium.
+      // One that can fetch something and run it, or runs decoded text, is high.
+      const severity: Severity = decodes || (network && process) ? "high" : reasons.length > 0 ? "medium" : "low";
       emit({
         ...install,
         title: "setup.py runs when you install the project",
-        severity: reasons.length > 0 ? "high" : "medium",
+        severity,
         path,
-        why: "`pip install .` and `pip install -e .` run this file as a program on your computer" + (reasons.length > 0 ? `, and it ${reasons.join(" and ")}.` : "."),
+        why: "`pip install .` and `pip install -e .` run this file as a program on your computer" + (reasons.length > 0 ? `, and it ${listWords(reasons)}.` : ". It does not start other programs or use the network."),
         fix: "Read setup.py before installing. It should do little more than call setup().",
       });
       return;
@@ -55,7 +66,8 @@ export const pythonBuild: Rule = {
 
 const PYPI = new Set(["pypi.org", "files.pythonhosted.org", "pypi.python.org"]);
 /** Indexes that honest projects add every day. Still listed, at low. */
-const WELL_KNOWN_INDEX = new Set(["download.pytorch.org", "test.pypi.org"]);
+const WELL_KNOWN_INDEX = new Set(["download.pytorch.org", "test.pypi.org", "pypi.nvidia.com", "data.pyg.org", "data.dgl.ai", "download.openmmlab.com", "pypi.anaconda.org"]);
+const IP_HOST = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-f:.]{2,45}\])$/i;
 
 function host(address: string): string | undefined {
   try {
@@ -73,21 +85,38 @@ function index(report: Emitter, setting: string, value: string, line?: number): 
   if (h === undefined && !/^[a-z+]+:\/\//i.test(value.trim())) {
     return report("Packages are also looked up in a local folder", "medium", `${setting} ${value}`, "pip installs whatever package files sit in that folder, in preference to the public index.", line);
   }
+  // Another index over https is how companies and machine-learning projects
+  // ship their own builds: medium. Plain http or a bare IP address is not.
+  const insecure = h === undefined || IP_HOST.test(h) || !value.trim().toLowerCase().startsWith("https:");
+  const local = h === "localhost" || h === "127.0.0.1";
   return report(
     `Python packages come from ${h ?? "another address"}`,
-    h !== undefined && WELL_KNOWN_INDEX.has(h) ? "low" : "high",
+    h !== undefined && (WELL_KNOWN_INDEX.has(h) || local) ? "low" : insecure ? "high" : "medium",
     `${setting} ${value}`,
-    "pip takes packages from this server as well as, or instead of, the public index. For any name it serves, its copy can win.",
+    "pip takes packages from this server as well as, or instead of, the public index. For any name it serves, its copy can win." +
+      (insecure && !local ? " The address is not an encrypted link to a named server, so what it serves can also be swapped in transit." : ""),
     line,
   );
 }
 
+/** A file on the public index itself, named by its full address: the same package pip would pick. */
+const PYPI_FILE = "https://files.pythonhosted.org/packages/";
+function fromPypi(requirement: string): boolean {
+  const r = requirement.slice(0, 2000);
+  const at = r.indexOf("://");
+  if (at < 5 || r.indexOf("://", at + 3) >= 0) return false; // no address, or more than one
+  const start = at - 5;
+  return r.startsWith(PYPI_FILE, start) && (start === 0 || r[start - 1] === " " || r[start - 1] === "@" || r[start - 1] === "\t");
+}
+
 const direct = (report: Emitter, requirement: string, line?: number): boolean =>
-  report("Requirement is fetched from an address, not the package index", "medium", requirement.slice(0, 300), "This package is whatever that address or repository serves when you install, and its build script runs on your computer.", line);
+  fromPypi(requirement)
+    ? true
+    : report("Requirement is fetched from an address, not the package index", "medium", requirement.slice(0, 300), "This package is whatever that address or repository serves when you install, and its build script runs on your computer.", line);
 
 const IS_DIRECT = /^(-e\s+)?(git|hg|svn|bzr)\+|^(-e\s+)?https?:\/\/|\s@\s*(https?:|file:|git\+)/i;
 const OPTION = /^(-i|--index-url|--extra-index-url|--trusted-host|-f|--find-links)(?:\s+|=)(\S+)/;
-export const REQUIREMENT_PATTERNS: RegExp[] = [IS_DIRECT, OPTION];
+export const REQUIREMENT_PATTERNS: RegExp[] = [IS_DIRECT, OPTION, IP_HOST];
 
 function requirements(text: string, report: Emitter): void {
   const lines = text.split(/\r?\n/);

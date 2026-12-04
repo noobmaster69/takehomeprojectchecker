@@ -6,8 +6,10 @@ import { dirTree } from "./inputs/dir.ts";
 import { zipTree } from "./inputs/zip.ts";
 import { renderText } from "./report/text.ts";
 import { RULES, TREE_RULES } from "./rules/index.ts";
+import { VERSION } from "./version.ts";
 
 const USAGE = `Usage: takehome-check <folder | file.zip> [--json] [--all] [--fail-on <severity>] [--no-color]
+       takehome-check --version
 
 Lists everything in a project that would run by itself, and when.
 Reads files only. Never runs git, a package manager or anything from the project.
@@ -34,6 +36,9 @@ async function main(argv: string[]): Promise<number> {
       const v = argv[++i] as Severity;
       if (!SEVERITIES.includes(v)) return usage(`--fail-on must be one of: ${SEVERITIES.join(", ")}`);
       failOn = v;
+    } else if (a === "--version") {
+      console.log(`takehome-check ${VERSION} (${RULES.length + TREE_RULES.length} checks)`);
+      return 0;
     } else if (a === "-h" || a === "--help") {
       console.log(USAGE);
       return 0;

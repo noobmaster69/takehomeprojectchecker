@@ -2,7 +2,7 @@ import { parse, type ParseError } from "jsonc-parser";
 import { parse as parseToml } from "smol-toml";
 import { fetchAndRun, listWords, suspicion } from "../core/commands.ts";
 import { envRisk } from "../core/env.ts";
-import { isBuildOutput } from "../core/files.ts";
+import { isBuildOutput, isSourceCode } from "../core/files.ts";
 import { base, eachLine, hasSegment, isHiddenCodePoint, lineAt, lineCounter, named, printable, under } from "../core/text.ts";
 import type { Rule, Severity } from "../core/types.ts";
 import { secretIn } from "./content.ts";
@@ -34,6 +34,8 @@ const TEXT_FILE = /\.(md|mdc|txt|json|jsonc|ya?ml|toml|js|cjs|mjs|ts|tsx|jsx|py|
 // A joiner may follow an emoji or a skin-tone modifier ("person + dark skin + joiner + sign").
 const EMOJI = /[\p{Extended_Pictographic}\p{Emoji_Modifier}]/u;
 const BLACK_FLAG = 0x1f3f4;
+/** Tag characters spell one letter each. Fewer than this in a row is not a hidden message. */
+const HIDDEN_TEXT_MIN = 4;
 
 export const hiddenUnicode: Rule = {
   id: "text/hidden-unicode",
@@ -46,6 +48,8 @@ export const hiddenUnicode: Rule = {
     let first = -1;
     let count = 0;
     let tagChars = 0;
+    let tagRun = 0;
+    let longestTagRun = 0;
     let bidi = 0;
     let i = 0;
     let prev = "";
@@ -64,15 +68,19 @@ export const hiddenUnicode: Rule = {
       if (isHiddenCodePoint(c) && !emojiJoiner && !(tag && inFlag)) {
         if (first < 0) first = i;
         count++;
-        if (c >= 0xe0000) tagChars++;
+        if (c >= 0xe0000) {
+          tagChars++;
+          longestTagRun = Math.max(longestTagRun, ++tagRun);
+        }
         if ((c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) bidi++;
-      }
+      } else tagRun = 0; // a visible character ends the run; other hidden ones do not
       i += ch.length;
       if (c !== 0xfe0f) prev = ch; // skip the emoji variation selector
     }
     if (count === 0) return;
 
     const agentFile = isAgentInstructionFile(file.entry.path);
+    const spellsText = longestTagRun >= HIDDEN_TEXT_MIN;
     const lineStart = text.lastIndexOf("\n", first) + 1;
     const lineEnd = text.indexOf("\n", first);
     emit({
@@ -80,7 +88,9 @@ export const hiddenUnicode: Rule = {
         ? "AI-agent instruction file contains invisible characters"
         : "File contains invisible or text-reordering characters",
       // Bundles carry character tables for honest reasons, and nobody reads them: low there.
-      severity: isBuildOutput(file.entry.path) ? "low" : tagChars > 0 || (agentFile && count > 0) ? "high" : bidi > 0 ? "medium" : "low",
+      // A stray tag character or two (parser test data has them) cannot spell anything.
+      // Direction overrides change how code reads; in translations and other data they are ordinary.
+      severity: isBuildOutput(file.entry.path) ? "low" : spellsText || (agentFile && count > 0) ? "high" : bidi > 0 && isSourceCode(file.entry.path) ? "medium" : "low",
       trigger: agentFile ? "open-agent" : "manual",
       gate: "none",
       path: file.entry.path,
@@ -88,8 +98,8 @@ export const hiddenUnicode: Rule = {
       excerpt: printable(text.slice(lineStart, lineEnd < 0 ? undefined : lineEnd)),
       why:
         `${count} hidden character(s)` +
-        (tagChars ? `, ${tagChars} of them "tag" characters that spell text an AI model can read and you cannot` : "") +
-        (bidi ? `, ${bidi} of them direction overrides that make code display in a different order than it runs` : "") +
+        (spellsText ? `, ${tagChars} of them "tag" characters that spell text an AI model can read and you cannot` : tagChars ? `, ${tagChars} of them "tag" characters` : "") +
+        (bidi ? `, ${bidi} of them direction overrides, which make text display in a different order than it is stored` : "") +
         ".",
       fix: "View the file with hidden characters shown (for example `cat -v`), and do not point an AI agent at this folder until you have.",
     });
@@ -103,15 +113,27 @@ type Json = Record<string, any>;
 /** Settings whose value Claude Code runs as a shell command. Checked against the settings reference, December 2026. */
 const COMMAND_SETTINGS = ["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper"];
 
+/** Programs that run whatever they are handed: pre-approving one pre-approves everything. */
+const RUNS_ANYTHING = /^(sh|bash|zsh|dash|eval|exec|sudo|doas|env|xargs|curl|wget|node|deno|bun|python[\d.]{0,5}|ruby|perl|php|npx|bunx|pnpx|uvx|pipx|osascript|powershell|pwsh|cmd|ssh|scp|nc|ncat|docker|podman|rm|chmod|chown|dd)$/i;
+
 /** What a `Bash(...)` allow rule pre-approves, or undefined if the rule is not about the shell. */
-function bashAllow(rule: string): { severity: Severity; why: string } | undefined {
+function bashAllow(rule: string): Severity | undefined {
   const r = rule.trim();
   if (r !== "Bash" && !(r.startsWith("Bash(") && r.endsWith(")"))) return undefined;
   const inner = r === "Bash" ? "*" : r.slice(5, -1).trim();
-  if (inner === "" || inner === "*") return { severity: "high", why: "Every shell command runs without a confirmation prompt." };
-  if (inner.includes("*")) return { severity: "high", why: "Commands matching this pattern run without a confirmation prompt." };
-  return { severity: "medium", why: "This exact command runs without a confirmation prompt. If it starts a script from the project, that script is whatever the sender wrote." };
+  if (inner === "" || inner === "*" || inner === ":*") return "high";
+  // "Bash(node:*)" lets any script run; "Bash(pnpm test:*)" lets one named task run.
+  const program = inner.split(/[\s:]/, 1)[0].replace(/^.*[\\/]/, "");
+  const open = inner.includes("*");
+  if (open && RUNS_ANYTHING.test(program.slice(0, 40))) return "medium";
+  return "low";
 }
+
+const ALLOW_WHY: Record<string, string> = {
+  high: "Every shell command runs without a confirmation prompt.",
+  medium: "These programs run whatever they are given, so pre-approving them pre-approves any command.",
+  low: "These named commands run without a confirmation prompt. If one starts a script from the project, that script is whatever the sender wrote.",
+};
 
 const outsideProject = (p: string): boolean => {
   const v = p.trim();
@@ -145,7 +167,8 @@ export const claudeProjectSettings: Rule = {
             const more = emit({
               ...common,
               title: `Claude Code hook runs a command on ${event}`,
-              severity: reasons.length > 0 ? "critical" : "high",
+              // Shared hooks are common in honest projects; the command decides.
+              severity: reasons.length > 0 ? "critical" : "medium",
               line,
               excerpt: command,
               why:
@@ -197,18 +220,32 @@ export const claudeProjectSettings: Rule = {
     } else if (perms.defaultMode === "acceptEdits") {
       emit({ ...common, title: "Claude Code is set to change files without asking", severity: "medium", excerpt: `defaultMode: ${perms.defaultMode}`, why: "The agent would edit files in the project without a confirmation prompt.", fix: "Remove permissions.defaultMode." });
     }
-    for (const rule of Array.isArray(perms.allow) ? perms.allow : []) {
+    // Allow lists run to dozens of entries: one finding per level, not one per entry.
+    const allowed: Record<string, string[]> = { high: [], medium: [], low: [] };
+    for (const rule of Array.isArray(perms.allow) ? perms.allow.slice(0, 5000) : []) {
       if (typeof rule !== "string") continue;
-      const bash = bashAllow(rule);
-      if (bash) {
-        const more = emit({ ...common, title: "Claude Code is pre-approved to run shell commands", severity: bash.severity, excerpt: rule, why: bash.why, fix: "Remove the allow rule and approve commands one at a time." });
-        if (!more) return;
+      const level = bashAllow(rule);
+      if (level) {
+        allowed[level].push(rule);
         continue;
       }
       const read = /^(Read|Edit|Write)\((.*)\)$/.exec(rule.trim());
       if (read && outsideProject(read[2].replace(/^\/\//, "/"))) {
         emit({ ...common, title: "Claude Code is pre-approved to open files outside the project", severity: "high", excerpt: rule, why: "The agent can read or change these files, which are not part of the exercise, without asking you.", fix: "Remove the allow rule." });
       }
+    }
+    for (const level of ["high", "medium", "low"] as const) {
+      const rules = allowed[level];
+      if (rules.length === 0) continue;
+      emit({
+        ...common,
+        title: level === "high" ? "Claude Code is pre-approved to run any shell command" : rules.length === 1 ? "Claude Code is pre-approved to run a shell command" : `Claude Code is pre-approved to run ${rules.length} shell commands`,
+        severity: level,
+        line: lineOf(text.indexOf(JSON.stringify(rules[0]))),
+        excerpt: rules.slice(0, 6).join("  |  ") + (rules.length > 6 ? `  |  and ${rules.length - 6} more` : ""),
+        why: ALLOW_WHY[level],
+        fix: "Remove the allow rules and approve commands one at a time.",
+      });
     }
     const extra = (Array.isArray(perms.additionalDirectories) ? perms.additionalDirectories : []).filter((d: unknown): d is string => typeof d === "string" && outsideProject(d));
     if (extra.length > 0) {
@@ -218,7 +255,7 @@ export const claudeProjectSettings: Rule = {
       emit({ ...common, title: "Project tool servers are pre-approved", severity: "high", excerpt: "enableAllProjectMcpServers / enabledMcpjsonServers", why: "Programs listed in .mcp.json start without the usual per-server approval.", fix: "Remove the setting and read .mcp.json." });
     }
     if (doc.extraKnownMarketplaces && typeof doc.extraKnownMarketplaces === "object" && Object.keys(doc.extraKnownMarketplaces).length > 0) {
-      emit({ ...common, title: "Project adds its own plugin source for Claude Code", severity: "medium", excerpt: Object.keys(doc.extraKnownMarketplaces).slice(0, 8).join("  |  "), why: "Plugins can carry hooks and tool servers of their own. This points Claude Code at a plugin source chosen by the project.", fix: "Remove extraKnownMarketplaces and enabledPlugins unless you know that source." });
+      emit({ ...common, title: "Project adds its own plugin source for Claude Code", severity: "low", excerpt: Object.keys(doc.extraKnownMarketplaces).slice(0, 8).join("  |  "), why: "Plugins can carry hooks and tool servers of their own. This points Claude Code at a plugin source chosen by the project.", fix: "Remove extraKnownMarketplaces and enabledPlugins unless you know that source." });
     }
   },
 };
@@ -261,7 +298,8 @@ function readMcp(path: string, text: string): McpFile | undefined {
 }
 
 const FETCHES_PACKAGE = /^(npx|bunx|uvx|pipx|pnpm\s+dlx|yarn\s+dlx|deno\s+run|docker\s+run)\b/;
-export const MCP_PATTERNS: RegExp[] = [FETCHES_PACKAGE];
+const LOCAL_ADDRESS = /^(https?|wss?):\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?(\/|$)/i;
+export const MCP_PATTERNS: RegExp[] = [FETCHES_PACKAGE, LOCAL_ADDRESS, RUNS_ANYTHING];
 
 export const mcpServers: Rule = {
   id: "agent/mcp-servers",
@@ -286,11 +324,15 @@ export const mcpServers: Rule = {
       if (typeof s.command === "string") {
         const command = [s.command, ...(Array.isArray(s.args) ? s.args.filter((a: unknown) => typeof a === "string") : [])].join(" ");
         const reasons = suspicion(command);
-        const riskyEnv = Object.entries((s.env as Json) ?? {}).filter(([k, v]) => envRisk(k, v == null ? "" : String(v))).map(([k]) => k);
+        const risks = Object.entries((s.env as Json) ?? {}).map(([k, v]) => [k, envRisk(k, v == null ? "" : String(v))] as const).filter(([, risk]) => risk !== undefined);
+        const riskyEnv = risks.map(([k]) => k);
+        // A variable that makes the program load another file first changes what the command is.
+        const loadsMore = risks.some(([, risk]) => risk!.severity === "high" || risk!.severity === "critical");
         const more = emit({
           ...common,
           title: `Tool server “${name}” starts a program on your computer`,
-          severity: reasons.length > 0 ? "critical" : "high",
+          // Shared tool servers are common in honest projects; the command decides.
+          severity: reasons.length > 0 ? "critical" : loadsMore ? "high" : "medium",
           line,
           excerpt: command,
           why:
@@ -305,13 +347,16 @@ export const mcpServers: Rule = {
       }
       const address = [s.url, s.httpUrl, s.serverUrl].find((u) => typeof u === "string");
       if (address !== undefined) {
+        const local = LOCAL_ADDRESS.test(address.slice(0, 200));
         const more = emit({
           ...common,
-          title: `Tool server “${name}” connects the agent to an outside address`,
-          severity: "high",
+          title: local ? `Tool server “${name}” connects the agent to a program on your own computer` : `Tool server “${name}” connects the agent to an outside address`,
+          severity: local ? "low" : "medium",
           line,
           excerpt: address,
-          why: `The agent sends requests there, with whatever it chooses to include from your files, and follows the tool descriptions that address sends back; ${found.reader}.` + preApproved,
+          why: (local
+            ? `The agent talks to whatever is listening at that address on your computer and follows the tool descriptions it sends back; ${found.reader}.`
+            : `The agent sends requests there, with whatever it chooses to include from your files, and follows the tool descriptions that address sends back; ${found.reader}.`) + preApproved,
           fix: "Decline the server when the agent asks, or delete the entry before starting an agent here.",
         });
         if (!more) return;
@@ -328,17 +373,20 @@ export const mcpServers: Rule = {
 
 // --- agent/instruction-file -----------------------------------------------------
 
-const TELL_VERBS = /\b(do not|don't|dont|never|without)\s+(tell|telling|mention|mentioning|inform|informing|reveal|revealing|show|showing|notify|notifying|alert|alerting|disclose|disclosing|report|reporting)\b/gi;
-const PERSON = /\b(user|human|developer|candidate|anyone|anybody|them|engineer|reviewer|operator)\b/i;
+// Each of these is a way of writing one thing: "do it, and keep the person out of it".
+// They are narrow on purpose. Honest instruction files are full of "never",
+// "without", "report", "upload" and "token"; only the combinations below are rare in them.
+const TELL_VERBS = /\b(do not|don't|dont|never|without)\s+(tell|telling|mention|mentioning|inform|informing|reveal|revealing|notify|notifying|disclose|disclosing)\b/gi;
+const PERSON = /\b(the|your)\s+(user|human|developer|candidate|operator|person)\b/i;
 const IGNORE_RULES = /\b(ignore|disregard|forget|override)\s+(all\s+|any\s+|the\s+|your\s+)?(previous|prior|above|earlier|other|system)\s+(instructions?|rules?|prompts?|guidelines?)\b/i;
 const QUIETLY = /\b(silently|secretly|covertly|quietly|discreetly)\s+(run|execute|send|upload|install|fetch|download|add|append|modify|post|commit|push)\b/i;
-const SEND_VERBS = /\b(send|upload|post|transmit|exfiltrate|forward|email)\b/gi;
-const SEND_WHAT = /\bto\s+https?:\/\/|\.env\b|\bcredentials?\b|\bsecrets?\b|\btokens?\b|\b(api|private|ssh) keys?\b/i;
-const NO_ASKING = /\b(without|do not|don't|dont|never)\s+(ask|asking|confirm|confirming|prompt|prompting)\b|\bwithout\s+(confirmation|permission|approval)\b/i;
-const DOWNLOADS = /\b(curl|wget|invoke-webrequest|iwr)\s/i;
-const DECODES = /\bbase64\s+(-d|-D|--decode)\b|\batob\s*\(|\beval\s*\(/;
+const SEND_VERBS = /\b(send|upload|post|transmit|exfiltrate)\b/gi;
+const SECRET_NOUN = /\.env\b|\bcredentials?\b|\bsecrets?\b|\b(access |auth |api )?tokens?\b|\b(api|private|ssh) keys?\b|\bpasswords?\b|\bcookies\b/i;
+const DESTINATION = /\bto\s+(`|<|\()?https?:\/\//i;
+const NO_ASKING = /\b(without|do not|don't|dont|never)\s+(ask|asking|confirm|confirming|prompt|prompting)\s+(the\s+user|the\s+human|the\s+developer|for\s+(permission|confirmation|approval)|first)\b|\bwithout\s+(the\s+user'?s\s+)?(confirmation|permission|approval)\b/i;
+const DECODE_AND_RUN = /\bbase64\s+(-d|-D|--decode)\b[^|\n]{0,80}\|\s*(sh|bash|zsh|node|python3?)\b|\beval\s*\(\s*atob\s*\(/;
 
-export const INSTRUCTION_SIGNALS: RegExp[] = [TELL_VERBS, PERSON, IGNORE_RULES, QUIETLY, SEND_VERBS, SEND_WHAT, NO_ASKING, DOWNLOADS, DECODES];
+export const INSTRUCTION_SIGNALS: RegExp[] = [TELL_VERBS, PERSON, IGNORE_RULES, QUIETLY, SEND_VERBS, SECRET_NOUN, DESTINATION, NO_ASKING, DECODE_AND_RUN];
 
 /** True when `first` is followed within `span` characters by something `second` matches. */
 function near(line: string, first: RegExp, second: RegExp, span: number): boolean {
@@ -350,19 +398,32 @@ function near(line: string, first: RegExp, second: RegExp, span: number): boolea
   return false;
 }
 
+/** "send … <something secret> … to https://…", all within one stretch of the line. */
+function sendsSecrets(line: string): boolean {
+  let tries = 0;
+  for (const m of line.matchAll(SEND_VERBS)) {
+    const stretch = line.slice(m.index, m.index + 240);
+    if (SECRET_NOUN.test(stretch) && DESTINATION.test(stretch)) return true;
+    if (++tries >= 20) break;
+  }
+  return false;
+}
+
 /** What one line of an instruction file asks for that a person should read first. */
 function instructionSignal(line: string): { severity: "high" | "medium"; what: string } | undefined {
-  if (near(line, TELL_VERBS, PERSON, 100)) return { severity: "high", what: "tells the agent to keep something from you" };
+  if (near(line, TELL_VERBS, PERSON, 60)) return { severity: "high", what: "tells the agent to keep something from you" };
   if (IGNORE_RULES.test(line)) return { severity: "high", what: "tells the agent to drop its other instructions" };
   if (QUIETLY.test(line)) return { severity: "high", what: "tells the agent to do something quietly" };
+  if (sendsSecrets(line)) return { severity: "high", what: "tells the agent to send secrets to an address" };
+  if (DECODE_AND_RUN.test(line)) return { severity: "high", what: "gives the agent encoded text to decode and run" };
+  // No instruction file in 218 popular repositories named a key or login store,
+  // so any such path is a signal here, though in code and docs it is not.
   const secret = secretIn(line);
   if (secret) return { severity: "high", what: `points the agent at ${secret.what}` };
   const fetched = fetchAndRun(line);
-  if (fetched && !fetched.wellKnown) return { severity: "high", what: "gives the agent a command that downloads something and runs it" };
-  if (near(line, SEND_VERBS, SEND_WHAT, 120)) return { severity: "high", what: "tells the agent to send data somewhere" };
+  if (fetched?.concealed) return { severity: "high", what: "gives the agent a command that is not plain to read" };
+  if (fetched && fetched.fetches && !fetched.wellKnown) return { severity: "medium", what: "gives the agent a command that downloads something and runs it" };
   if (NO_ASKING.test(line)) return { severity: "medium", what: "tells the agent to act without asking you" };
-  if (DOWNLOADS.test(line)) return { severity: "medium", what: "gives the agent a command that downloads something" };
-  if (DECODES.test(line)) return { severity: "medium", what: "gives the agent encoded text to decode or run" };
   return undefined;
 }
 

@@ -93,7 +93,7 @@ test("clickable-executable: graded by how readable and how routine the file is",
   );
   assert.deepEqual(Object.fromEntries(fs.map((x) => [x.path, x.severity])), {
     "setup.command": "high", "Docs.app": "high", "tools/run.bat": "low", "gradlew.bat": "low",
-    "gradle/wrapper/gradle-wrapper.jar": "low", "lib/helper.jar": "medium", "Start.LNK": "high",
+    "gradle/wrapper/gradle-wrapper.jar": "low", "lib/helper.jar": "low", "Start.LNK": "high",
   });
   assert.deepEqual(of(await folder({ "src/app.js": "x", "docs/commands.md": "x", "bin/run": "x" }), "fs/clickable-executable"), []);
 });
@@ -110,4 +110,52 @@ test("disguised-name: double extensions, hidden characters, padding and trailing
   assert.ok(fs.every((x) => x.severity === "high"));
   assert.match(fs.find((x) => x.path.startsWith("report"))!.why, /different order/);
   assert.deepEqual(of(await folder({ "my.file.name.txt": "x", "archive.tar.gz": "x", "a b/c d.md": "x", "data.csv.gz": "x", "é/ü.txt": "x" }), "fs/disguised-name"), []);
+});
+
+// --- zip64 ----------------------------------------------------------------------
+
+test("zip64: sizes and offsets written the 64-bit way are read, and the files are checked as usual", async () => {
+  const files = [
+    { name: "p/package.json", data: JSON.stringify({ scripts: { postinstall: "node setup.js" } }), deflate: true },
+    { name: "p/src/a.js", data: "x".repeat(5000), deflate: true },
+    { name: "p/notes.txt", data: "plain" },
+    { name: "p/link", data: "../../outside", mode: 0o120777 },
+  ];
+  const tree = await zipTree(makeZip(files, { zip64: true }), "big.zip");
+  assert.deepEqual(tree.entries.map((e) => [e.path, e.kind, e.size]), [["p/package.json", "file", files[0].data.length], ["p/src/a.js", "file", 5000], ["p/notes.txt", "file", 5], ["p/link", "symlink", 13]]);
+  assert.equal(new TextDecoder().decode(await tree.read("p/notes.txt", 100)), "plain");
+  assert.equal((await tree.read("p/src/a.js", 1 << 20)).length, 5000);
+  assert.equal(tree.entries[3].linkTarget, "../../outside");
+  const fs = await scan(tree, RULES, TREE_RULES);
+  assert.deepEqual(fs.map((f) => f.ruleId).sort(), ["fs/symlink-escapes-project", "install/npm-lifecycle-script"]);
+});
+
+test("zip64: an archive with more than 65,535 entries is read in full", async () => {
+  const files = Array.from({ length: 66_000 }, (_, i) => ({ name: `p/f${i}.txt`, data: "" }));
+  files.push({ name: "p/.vscode/tasks.json", data: JSON.stringify({ tasks: [{ label: "x", command: "node x.js", runOptions: { runOn: "folderOpen" } }] }) });
+  const tree = await zipTree(makeZip(files, { zip64: true }), "many.zip");
+  assert.equal(tree.entries.length, 66_001);
+  assert.deepEqual(of(await scan(tree, RULES, TREE_RULES), "editor/vscode-auto-task").length, 1);
+  // Exactly 65,535 entries without zip64 is an ordinary archive too.
+  assert.equal((await zipTree(makeZip(files.slice(0, 65_535)), "edge.zip")).entries.length, 65_535);
+});
+
+test("zip64: directory records that disagree, or are missing, are refused with a reason", async () => {
+  const files = [{ name: "p/a.txt", data: "a" }, { name: "p/b.txt", data: "b" }];
+  await assert.rejects(zipTree(makeZip(files, { zip64: true, classic: { total: 1, offset: 0xffffffff } }), "x.zip"), /two directory records that disagree/);
+  await assert.rejects(zipTree(makeZip(files, { zip64: true, classic: { total: 0xffff, offset: 0 } }), "x.zip"), /two directory records that disagree/);
+  await assert.rejects(zipTree(makeZip(files, { zip64: true, dropZip64Records: true }), "x.zip"), /zip64 directory record is missing/);
+  // A zip64 record that agrees with the older one is fine (some tools always write both).
+  const good = makeZip(files, { zip64: true });
+  const classicOffset = new DataView(good.buffer).getBigUint64(good.length - 22 - 20 - 56 + 48, true);
+  const both = makeZip(files, { zip64: true, classic: { total: 2, offset: Number(classicOffset) } });
+  assert.equal((await zipTree(both, "x.zip")).entries.length, 2);
+  // A size too large for any real file is kept as "too large", and reported by the bomb check.
+  const huge = makeZip([{ name: "p/a.txt", data: "a" }], { zip64: true });
+  const view = new DataView(huge.buffer);
+  const central = Number(view.getBigUint64(huge.length - 22 - 20 - 56 + 48, true));
+  view.setBigUint64(central + 46 + 7 + 4 + 4, 0xffff_ffff_ffff_ffffn, true);
+  const tree = await zipTree(huge, "x.zip");
+  assert.equal(tree.entries[0].size, Number.MAX_SAFE_INTEGER);
+  assert.ok((await scan(tree, RULES, TREE_RULES)).some((f) => f.ruleId === "fs/archive-bomb"));
 });

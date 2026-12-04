@@ -64,13 +64,23 @@ test("obfuscated code: what bundlers and encoders write is not a sign of hiding"
   // Encoding to base64 next to an eval (source-map plugins do this) is not decoding and running.
   const encoder = 'const footer = "//# sourceMappingURL=data:application/json;base64," + Buffer.from(JSON.stringify(map)).toString("base64");\nmodule.exports = `eval(${JSON.stringify(source + footer)})`;\neval(text);\n';
   assert.deepEqual(await one("lib/EvalSourceMapDevToolPlugin.js", encoder, OBF), []);
-  // Bundlers split a module name so that other bundlers leave it alone: fine in build output, a sign in source.
+  // Bundlers split a module name so that other bundlers leave it alone. Only a
+  // name that runs programs, opens connections or reads files is worth hiding.
   const split = "const url = require('u' + 'rl');\n";
   assert.deepEqual(await one("dist/shared/rollup.js", split, OBF), []);
-  assert.equal(worst(await one("src/shared/loader.js", split, OBF)), "high");
+  assert.deepEqual(await one("src/shared/loader.js", split, OBF), []);
+  assert.equal(worst(await one("src/shared/loader.js", "const cp = require('child_' + 'process');\n", OBF)), "high");
+  assert.deepEqual(await one("dist/shared/rollup.js", "const cp = require('child_' + 'process');\n", OBF), []);
+  // A path split in two is a local file either way; evaluating a plain string hides nothing.
+  assert.deepEqual(await one("test/cases/context/index.js", 'expect(require("." + "/" + tw + "o")).toBe(2);\nrequire("./sing" + "ular.js").value = 2;\n', OBF), []);
+  assert.deepEqual(await one("test/global/index.js", 'var method = shouldBeGlobal[String.fromCharCode(40, 40, 40)];\neval("expect(shouldBeGlobal.value1).toBe(1)");\nvar g = Function("return this")();\n', OBF), []);
+  assert.equal(worst(await one("src/a.js", 'var s = String.fromCharCode(101, 99);\neval("" + s);\n', OBF)), "high");
+  assert.equal(worst(await one("src/a.js", 'const cp = require("" + "child_process");\n', OBF)), "high");
   // Decoding and running is still reported, in source and in build output with the strong signs.
   assert.equal(worst(await one("src/a.js", 'eval(Buffer.from(payload, "base64").toString());\n', OBF)), "high");
-  assert.equal(worst(await one("dist/a.js", "const r = process.mainModule.require;\n", OBF)), "high");
+  assert.equal(worst(await one("dist/a.js", "const r = process.mainModule.require;\n", OBF)), "medium");
+  // A table of every byte in order is data, not spelled-out text.
+  assert.deepEqual(await one("src/table.js", 'const t = "\\x00\\x01\\x02\\x03\\x04\\x05\\x06\\x07\\x08\\x09\\x0a\\x0b\\x0c";\n', OBF), []);
 });
 
 test("hidden characters: emoji flags and skin tones are not hidden text", async () => {
@@ -82,6 +92,9 @@ test("hidden characters: emoji flags and skin tones are not hidden text", async 
   const hidden = [..."ignore"].map((c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("");
   assert.equal(worst(await one("src/a.js", `const a = "x${hidden}";\n`, UNI)), "high");
   assert.equal(worst(await one("src/a.js", `const a = "${england} and ${hidden}";\n`, UNI)), "high");
+  // One stray tag character (parser test data) cannot spell anything: reported, but low.
+  assert.equal(worst(await one("test/fixtures/parser/index.js", "x = \u{E0001};\n", UNI)), "low");
+  assert.equal(worst(await one("src/a.js", `const a = "x${hidden.slice(0, 8)}";\n`, UNI)), "high");
   // In a bundle nobody reads the text, so the same thing is low there.
   assert.equal(worst(await one("dist/a.js", `const a = "x${hidden}";\n`, UNI)), "low");
 });
@@ -98,10 +111,12 @@ test("long lines: packed data and generated code are not graded as hidden progra
 test("secret paths: words in a sentence and names in data are not paths", async () => {
   const SECRET = "content/secret-path";
   assert.deepEqual(await one("clients/cognito.d.ts", "   * Provides the login data for the identity pool. Local extension settings are ignored.\n", SECRET), []);
-  assert.equal(worst(await one("src/a.js", 'const p = profile + "/Login Data";\n', SECRET)), "high");
-  // A key name in a data file is low; the same path in a script is medium; in generated HTML docs it is low.
+  assert.equal(worst(await one("src/a.js", 'const p = profile + "/Login Data";\n', SECRET)), "medium");
+  // A browser profile folder is where test tools point a browser; the login store inside it is another matter.
+  assert.equal(worst(await one("src/launcher.js", 'const dir = path.join(home, ".config/google-chrome");\n', SECRET)), "low");
+  // A key name in a data file, the same path in a deploy script, and generated HTML docs are all low.
   assert.equal(worst(await one("apis/batch.examples.json", '{ "ec2KeyPair": "id_rsa" }\n', SECRET)), "low");
-  assert.equal(worst(await one("scripts/sync.sh", "rsync -e 'ssh -i ~/.ssh/id_rsa' . host:\n", SECRET)), "medium");
+  assert.equal(worst(await one("scripts/sync.sh", "rsync -e 'ssh -i ~/.ssh/id_rsa' . host:\n", SECRET)), "low");
   assert.equal(worst(await one("docs/api/index.html", "<code>~/.aws/credentials</code>\n", SECRET)), "low");
   // Type declarations carry documentation and do not run.
   assert.equal(worst(await one("clients/datasync.d.ts", "   * (for example, file:///home/user/.ssh/object_storage_certificates.pem).\n", SECRET)), "low");

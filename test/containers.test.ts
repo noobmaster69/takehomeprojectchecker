@@ -37,9 +37,9 @@ test("devcontainer-host-command evasion: comments and trailing commas", async ()
   assert.deepEqual(fs.map((f) => f.excerpt), ["sh ./real.sh"]);
 });
 
-test("devcontainer-lifecycle: medium by default, high when the command looks wrong", async () => {
+test("devcontainer-lifecycle: low by default, high when the command looks wrong", async () => {
   const fs = of(await run(dc({ postCreateCommand: "npm install", postStartCommand: "echo aGk= | base64 -d | sh", onCreateCommand: { a: "make setup" } })), "container/devcontainer-lifecycle");
-  assert.deepEqual(Object.fromEntries(fs.map((f) => [f.excerpt, f.severity])), { "npm install": "medium", "echo aGk= | base64 -d | sh": "high", "make setup": "medium" });
+  assert.deepEqual(Object.fromEntries(fs.map((f) => [f.excerpt, f.severity])), { "npm install": "low", "echo aGk= | base64 -d | sh": "high", "make setup": "low" });
 });
 
 test("devcontainer-host-access: privileged, capabilities, run arguments and mounts", async () => {
@@ -56,13 +56,15 @@ test("devcontainer-host-access: privileged, capabilities, run arguments and moun
     "container/devcontainer-host-access",
   );
   assert.deepEqual(fs.map((f) => [f.severity, f.excerpt]).sort(), [
-    ["high", "--cap-add NET_ADMIN"],
-    ["high", "--pid host"],
-    ["high", "-v /var/run/docker.sock:/var/run/docker.sock"],
+    // Your whole disk and your key folder: high. Wide access to the machine
+    // that honest container setups also ask for: medium.
     ["high", "/ -> /host"],
-    ["high", "SYS_ADMIN"],
-    ["high", "privileged: true"],
     ["high", "source=${localEnv:HOME}/.ssh,target=/root/.ssh,type=bind"],
+    ["medium", "--cap-add NET_ADMIN"],
+    ["medium", "--pid host"],
+    ["medium", "-v /var/run/docker.sock:/var/run/docker.sock"],
+    ["medium", "SYS_ADMIN"],
+    ["medium", "privileged: true"],
     ["medium", "--network host"],
     ["medium", "source=${localWorkspaceFolder}/..,target=/workspace,type=bind"],
   ].sort());
@@ -96,14 +98,26 @@ volumes:
   const fs = of(await run({ "docker-compose.yml": yaml }), "container/compose-host-access");
   assert.ok(fs.every((f) => f.title.startsWith("Service “agent”") && f.trigger === "container" && f.line === 9));
   assert.deepEqual(fs.map((f) => [f.severity, f.excerpt]).sort(), [
-    ["high", "/var/run/docker.sock:/var/run/docker.sock"],
-    ["high", "NET_ADMIN"],
-    ["high", "pid: host"],
-    ["high", "privileged: true"],
     ["high", "~/.aws:/root/.aws:ro"],
     ["medium", "../.. -> /up"],
+    ["medium", "/var/run/docker.sock:/var/run/docker.sock"],
+    ["medium", "NET_ADMIN"],
     ["medium", "network_mode: host"],
+    ["medium", "pid: host"],
+    ["medium", "privileged: true"],
   ]);
+});
+
+test("compose-host-access: a relative folder is followed from where the file sits", async () => {
+  // ".." from .devcontainer is the project itself, which the container is for.
+  const inside = "services:\n  app:\n    image: x\n    volumes:\n      - ..:/workspace:cached\n";
+  assert.deepEqual(of(await run({ ".devcontainer/docker-compose.yml": inside, "README.md": "x" }), "container/compose-host-access"), []);
+  // The same line in a file at the top climbs out of the project.
+  const out = of(await run({ "docker-compose.yml": inside, "README.md": "x" }), "container/compose-host-access");
+  assert.deepEqual(out.map((f) => [f.severity, f.excerpt]), [["medium", "..:/workspace:cached"]]);
+  // Two levels up from one level down still leaves the project.
+  const further = "services:\n  app:\n    image: x\n    volumes:\n      - ../..:/workspace\n";
+  assert.equal(of(await run({ ".devcontainer/docker-compose.yml": further }), "container/compose-host-access").length, 1);
 });
 
 test("compose-host-access: clean files, other names, and dependency folders", async () => {

@@ -24,6 +24,9 @@ const out = option("--out") ?? "fp-results";
 const localDir = option("--dir");
 const MAX_ZIP = 512 * 1024 * 1024;
 const BUDGET = { critical: 0, high: 0.02, medium: 0.15 };
+// The checker stops at 100,000 entries. A few very large repositories have
+// more, and leaving them out would make this run kinder than it should be.
+const LIMITS = { maxEntries: 400_000 };
 
 await mkdir(join(out, "zips"), { recursive: true });
 
@@ -34,6 +37,20 @@ function commitOf(bytes) {
   return /[0-9a-f]{40}$/.exec(text)?.[0];
 }
 
+/** Fetch, waiting and trying again when the server says "slow down" or has a bad moment. */
+async function download(url) {
+  for (let attempt = 1; ; attempt++) {
+    const res = await fetch(url);
+    if (res.ok) return res;
+    const retry = res.status === 429 || res.status >= 500;
+    if (!retry || attempt === 5) throw new Error(`download failed: HTTP ${res.status}`);
+    const asked = Number(res.headers.get("retry-after"));
+    const wait = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 300) : 20 * 2 ** (attempt - 1);
+    process.stderr.write(`      HTTP ${res.status}, waiting ${wait} s before trying again\n`);
+    await new Promise((done) => setTimeout(done, wait * 1000));
+  }
+}
+
 /** name -> { tree } for every project to check. */
 async function* projects() {
   if (localDir) {
@@ -41,7 +58,7 @@ async function* projects() {
       const path = join(localDir, name);
       const st = await stat(path);
       if (st.isDirectory()) yield { name, load: () => dirTree(path) };
-      else if (name.endsWith(".zip") && st.size <= MAX_ZIP) yield { name, load: async () => zipTree(new Uint8Array(await readFile(path)), name) };
+      else if (name.endsWith(".zip") && st.size <= MAX_ZIP) yield { name, load: async () => zipTree(new Uint8Array(await readFile(path)), name, LIMITS) };
     }
     return;
   }
@@ -64,8 +81,7 @@ async function* projects() {
         try {
           bytes = new Uint8Array(await readFile(file));
         } catch {
-          const res = await fetch(`https://codeload.github.com/${repo}/zip/${lock.get(repo) ?? "HEAD"}`);
-          if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
+          const res = await download(`https://codeload.github.com/${repo}/zip/${lock.get(repo) ?? "HEAD"}`);
           bytes = new Uint8Array(await res.arrayBuffer());
           if (bytes.length > MAX_ZIP) throw new Error("archive is larger than 512 MB");
           await writeFile(file, bytes);
@@ -73,7 +89,7 @@ async function* projects() {
         const sha = commitOf(bytes);
         if (sha) lock.set(repo, sha);
         await writeFile(join(out, "lock.txt"), [...lock].map(([r, s]) => `${r}@${s}`).join("\n") + "\n");
-        return zipTree(bytes, repo);
+        return zipTree(bytes, repo, LIMITS);
       },
     };
   }

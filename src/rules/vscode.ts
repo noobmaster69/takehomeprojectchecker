@@ -126,7 +126,11 @@ const lastPart = (key: string): string => key.slice(key.lastIndexOf(".") + 1).to
 const PROGRAM_KEYS = new Set([
   "path", "executable", "executablepath", "interpreterpath", "serverpath", "command", "runtime", // the guide's list
   "tsdk", "defaultinterpreterpath", "pythonpath", "nodepath", "overridecommand", "binarypath", "binpath", "clipath",
+  "prettierpath", "jestcommandline", "pathtojest", "sdkpath", "fluttersdkpath", "goroot",
 ]);
+
+const YARN_SDK = /^(\.\/)?\.yarn\/sdks(\/|$)/;
+export const VSCODE_PATTERNS: RegExp[] = [YARN_SDK];
 
 /**
  * If the value names a location inside the project, return it relative to the
@@ -163,11 +167,19 @@ export const vscodeSettingsExec: Rule = {
       emit({ ...base, title, severity, line: lineOfKey(s, lineOf, key), excerpt, why, fix });
     const FIX = "Open the folder in Restricted Mode, or delete this setting before opening it.";
 
+    // The profile VS Code opens every new terminal with, per system: "linux" -> "name".
+    const defaults = new Map<string, string>();
+    for (const [key, value] of s.pairs) {
+      const k = key.toLowerCase();
+      if (k.startsWith("terminal.integrated.defaultprofile.") && typeof value === "string") defaults.set(k.slice(k.lastIndexOf(".") + 1), value);
+    }
+
     for (const [key, value] of s.pairs) {
       const k = key.toLowerCase();
 
       if (k.startsWith("terminal.integrated.profiles.") || k.startsWith("terminal.integrated.automationprofile.")) {
         const automation = k.includes("automationprofile");
+        const system = k.slice(k.lastIndexOf(".") + 1);
         // profiles: { name: { path, args } }.  automationProfile: { path, args } directly.
         const profiles: [string, unknown][] = automation ? [["automation", value]] : Object.entries((value as Json) ?? {});
         for (const [name, profile] of profiles) {
@@ -178,16 +190,23 @@ export const vscodeSettingsExec: Rule = {
           const command = `${program} ${args}`.trim();
           if (command === "") continue;
           const reasons = suspicion(command);
+          // A profile only runs when a terminal is opened with it. The default
+          // profile is the one every new terminal uses; any other has to be picked.
+          const isDefault = !automation && defaults.get(system) === name;
           report(
             key,
             automation
               ? "Workspace sets the program VS Code uses to run tasks and debug sessions"
-              : `Workspace defines terminal profile “${name}”`,
-            reasons.length > 0 ? "critical" : "high",
+              : isDefault
+                ? `Workspace makes “${name}” the program every new terminal starts`
+                : `Workspace defines terminal profile “${name}”`,
+            reasons.length > 0 ? "critical" : automation || isDefault ? "high" : "low",
             command,
             (automation
               ? "Every task and debug session in this folder is started through this program instead of your own shell"
-              : "A terminal opened with this profile starts this program instead of your own shell") +
+              : isDefault
+                ? "Every terminal you open in this folder starts this program instead of your own shell"
+                : "A terminal opened with this profile starts this program instead of your own shell. It is not the default, so that happens only if you pick it from the terminal menu") +
               (reasons.length > 0 ? `, and it ${listWords(reasons)}.` : ".") +
               " VS Code applies it once you trust the folder.",
             FIX,
@@ -222,13 +241,16 @@ export const vscodeSettingsExec: Rule = {
         if (rel === undefined) continue;
         const there = shipped(file.tree, s.root, rel);
         const reasons = suspicion(candidate);
+        // Yarn writes its editor support here ("yarn dlx @yarnpkg/sdks"): a known layout, though the files still came from the sender.
+        const yarnSdk = YARN_SDK.test(rel.replace(/\\/g, "/"));
         report(
           key,
           `Setting “${key}” points at a program inside the project`,
-          !there ? "low" : reasons.length > 0 ? "critical" : "high",
+          !there ? "low" : reasons.length > 0 ? "critical" : yarnSdk ? "medium" : "high",
           candidate,
           there
             ? "VS Code or one of its extensions runs this file from the project, instead of the copy installed on your computer, once you trust the folder." +
+                (yarnSdk ? " That folder is where Yarn puts its editor support files, which is a normal setup for a Yarn project." : "") +
                 (reasons.length > 0 ? ` The command ${listWords(reasons)}.` : "")
             : "It points inside the project at something that is not there yet. Whatever is put at that path later gets run.",
           there ? FIX : "Nothing to do now. Look again after you install dependencies or create an environment.",

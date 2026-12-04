@@ -61,6 +61,11 @@ test("S10: dependencies are exact versions, few, and install scripts are off", (
   for (const hook of ["preinstall", "install", "postinstall", "prepare"]) assert.equal(pkg.scripts?.[hook], undefined, hook);
 });
 
+test("the version the tool prints is the one in package.json", async () => {
+  const { VERSION } = await import("../src/version.ts");
+  assert.equal(VERSION, JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version);
+});
+
 // --- S6: patterns ---------------------------------------------------------------
 
 /** Every regular expression a module exports, alone or inside arrays and tables. */
@@ -187,17 +192,19 @@ function mutate(bytes: Uint8Array, random: () => number): Uint8Array {
 }
 
 test("fuzz: the zip reader returns or throws on damaged archives, and never hangs", { timeout: 120_000 }, async () => {
-  const valid = makeZip([
+  const files = [
     { name: "p/package.json", data: `{"scripts":{"postinstall":"node a.js"}}`, deflate: true },
     { name: "p/.vscode/tasks.json", data: `{"tasks":[]}` },
     { name: "p/link", data: "../x", mode: 0o120777 },
     { name: "p/src/", data: "" },
     { name: "p/src/a.js", data: "x".repeat(3000), deflate: true },
-  ]);
+  ];
+  // Both ways of writing an archive: the classic records and the zip64 ones.
+  const valid = [makeZip(files), makeZip(files, { zip64: true })];
   const random = rng(20261204);
   let threw = 0;
   for (let i = 0; i < 1500; i++) {
-    const bytes = mutate(valid, random);
+    const bytes = mutate(valid[i % 2], random);
     const t0 = performance.now();
     try {
       const tree = await zipTree(bytes, "fuzz.zip");

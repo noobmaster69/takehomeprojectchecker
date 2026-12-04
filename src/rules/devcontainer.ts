@@ -72,7 +72,8 @@ export const devcontainerLifecycle: Rule = {
         const reasons = suspicion(cmd, OWN_FOLDERS);
         emit({
           title: `Dev container runs “${key}” by itself`,
-          severity: reasons.length > 0 ? "high" : "medium",
+          // Nearly every dev container has setup commands, and they run in the container: low unless the command looks wrong.
+          severity: reasons.length > 0 ? "high" : "low",
           trigger: "open-editor",
           gate: "prompt",
           path: file.entry.path,
