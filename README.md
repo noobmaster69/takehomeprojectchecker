@@ -99,6 +99,8 @@ That writes two files into `dist/`:
 
 Open `dist/takehome-check.html` in a browser and drop a zip on it, or choose one with the button. The archive is read inside the page, in a worker. The page's content security policy forbids every network connection, so it has no way to send the file anywhere. The footer shows the version and the number of checks.
 
+To host it, serve that one file. `vercel.json` in this repository does that on Vercel: it runs `npm run build` and serves the page at `/`.
+
 ### The command line
 
 ```bash
