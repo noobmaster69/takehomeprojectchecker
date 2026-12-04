@@ -96,3 +96,21 @@ test("evasion: a link or special file where a new rule's config file should be",
     assert.ok(fs.some((f) => f.ruleId === "fs/special-file-at-config-path" && f.path === path), path);
   }
 });
+
+test("text: a long line is read in overlapping pieces that together cover all of it", async () => {
+  const { eachPiece, MAX_LINE } = await import("../src/core/text.ts");
+  const long = Array.from({ length: 9000 }, (_, i) => String.fromCharCode(97 + (i % 26))).join("");
+  const pieces: [string, number][] = [];
+  eachPiece(`short\n${long}\nlast`, (piece, lineNo) => void pieces.push([piece, lineNo]));
+  assert.deepEqual(pieces[0], ["short", 1]);
+  assert.deepEqual(pieces[pieces.length - 1], ["last", 3]);
+  const middle = pieces.filter(([, n]) => n === 2).map(([p]) => p);
+  assert.ok(middle.every((p) => p.length <= MAX_LINE));
+  // Every 150-character stretch of the long line sits whole inside some piece.
+  for (let at = 0; at + 150 <= long.length; at += 37) assert.ok(middle.some((p) => p.includes(long.slice(at, at + 150))), String(at));
+  // Stopping early works, and the amount of text handed over stays proportional to the input.
+  let calls = 0;
+  eachPiece(long, () => ++calls < 2);
+  assert.equal(calls, 2);
+  assert.ok(middle.reduce((n, p) => n + p.length, 0) < long.length * 1.2);
+});

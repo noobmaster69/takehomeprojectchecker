@@ -2,6 +2,7 @@ import { parse, type ParseError } from "jsonc-parser";
 import { parse as parseToml } from "smol-toml";
 import { fetchAndRun, listWords, suspicion } from "../core/commands.ts";
 import { envRisk } from "../core/env.ts";
+import { isBuildOutput } from "../core/files.ts";
 import { base, eachLine, hasSegment, isHiddenCodePoint, lineAt, lineCounter, named, printable, under } from "../core/text.ts";
 import type { Rule, Severity } from "../core/types.ts";
 import { secretIn } from "./content.ts";
@@ -30,7 +31,9 @@ export function isAgentInstructionFile(p: string): boolean {
 
 const TEXT_FILE = /\.(md|mdc|txt|json|jsonc|ya?ml|toml|js|cjs|mjs|ts|tsx|jsx|py|rb|go|rs|java|kt|cs|php|sh|bash|zsh|ps1|html|css|xml|gradle|cfg|ini|conf)$|(^|\/)(\.cursorrules|\.windsurfrules|\.clinerules|Makefile|Dockerfile|Gemfile|Rakefile)$/i;
 
-const EMOJI = /\p{Extended_Pictographic}/u;
+// A joiner may follow an emoji or a skin-tone modifier ("person + dark skin + joiner + sign").
+const EMOJI = /[\p{Extended_Pictographic}\p{Emoji_Modifier}]/u;
+const BLACK_FLAG = 0x1f3f4;
 
 export const hiddenUnicode: Rule = {
   id: "text/hidden-unicode",
@@ -46,12 +49,19 @@ export const hiddenUnicode: Rule = {
     let bidi = 0;
     let i = 0;
     let prev = "";
+    let inFlag = false;
     for (const ch of text) {
       const c = ch.codePointAt(0)!;
       // A zero-width joiner between two emoji is how family and flag emoji are built.
       const emojiJoiner = c === 0x200d && EMOJI.test(prev);
+      // The flags of England, Scotland and Wales are a black flag followed by
+      // tag characters. That is the one honest use of them; a run that does not
+      // start at a black flag is still counted.
+      const tag = c >= 0xe0020 && c <= 0xe007f;
+      if (c === BLACK_FLAG) inFlag = true;
+      else if (!tag) inFlag = false;
       // A byte-order mark at the very start is normal and was already stripped.
-      if (isHiddenCodePoint(c) && !emojiJoiner) {
+      if (isHiddenCodePoint(c) && !emojiJoiner && !(tag && inFlag)) {
         if (first < 0) first = i;
         count++;
         if (c >= 0xe0000) tagChars++;
@@ -69,7 +79,8 @@ export const hiddenUnicode: Rule = {
       title: agentFile
         ? "AI-agent instruction file contains invisible characters"
         : "File contains invisible or text-reordering characters",
-      severity: tagChars > 0 || (agentFile && count > 0) ? "high" : bidi > 0 ? "medium" : "low",
+      // Bundles carry character tables for honest reasons, and nobody reads them: low there.
+      severity: isBuildOutput(file.entry.path) ? "low" : tagChars > 0 || (agentFile && count > 0) ? "high" : bidi > 0 ? "medium" : "low",
       trigger: agentFile ? "open-agent" : "manual",
       gate: "none",
       path: file.entry.path,

@@ -1,4 +1,5 @@
 // What the written instructions ask the candidate to do by hand (guide section 9.7).
+import { isDependencyFolder } from "../core/files.ts";
 import { extOf, base, eachLine } from "../core/text.ts";
 import type { Rule, Severity } from "../core/types.ts";
 
@@ -52,7 +53,7 @@ export const readmeInstructions: Rule = {
   id: "run/readme-instructions",
   summary: "Written instructions that ask you to lower your guard",
   configPath: false,
-  match: (p, e) => e.size < 2_000_000 && base(p).length < 120 && INSTRUCTION_NAME.test(base(p)) && TEXT_EXT.has(extOf(p)),
+  match: (p, e) => e.size < 2_000_000 && base(p).length < 120 && !isDependencyFolder(p) && INSTRUCTION_NAME.test(base(p)) && TEXT_EXT.has(extOf(p)),
 
   async check(file, emit) {
     const text = await file.text();

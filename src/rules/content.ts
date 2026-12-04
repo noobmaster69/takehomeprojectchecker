@@ -4,9 +4,9 @@
 import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 import { fetchAndRun, listWords } from "../core/commands.ts";
 import { envRisk } from "../core/env.ts";
-import { autoRun, isBuildOutput, isCiConfig, isData, isDependencyFolder, isDoc, isDockerfile, isJs, isScript, isSourceCode, lower, raise } from "../core/files.ts";
+import { autoRun, isBuildOutput, isCiConfig, isData, isDependencyFolder, isDoc, isDockerfile, isHtml, isJs, isSourceCode, lower, raise } from "../core/files.ts";
 import { parseDotenv } from "../core/keyvalue.ts";
-import { base, eachLine, lineCounter, named, printable, under } from "../core/text.ts";
+import { base, eachLine, eachPiece, lineCounter, named, printable, under } from "../core/text.ts";
 import type { Gate, Rule, Severity, Trigger } from "../core/types.ts";
 import { readYaml } from "../core/yaml.ts";
 
@@ -140,6 +140,8 @@ function offscreenAt(text: string): number {
   return -1;
 }
 
+const CODE_WORDS = /\b(function|return|var|const|let|if|for|while|new|typeof)\b|=>/g;
+
 /** Does this stretch of a long line read as program code rather than as data? */
 function looksLikeCode(sample: string): boolean {
   let parens = 0;
@@ -149,7 +151,11 @@ function looksLikeCode(sample: string): boolean {
     if (c === 40) parens++;
     else if (c === 59 || c === 61) statements++;
   }
-  return parens >= 10 && statements >= 8;
+  if (parens < 10 || statements < 8) return false;
+  // Packed data (word lists, encoded blobs) has the punctuation but not the words.
+  let words = 0;
+  for (const _ of sample.matchAll(CODE_WORDS)) if (++words >= 6) return true;
+  return false;
 }
 
 export const offscreenCode: Rule = {
@@ -193,13 +199,22 @@ export const offscreenCode: Rule = {
     if (ordinaryChars / (lines - long.length) > 200) return; // minified throughout, not hidden in plain sight
     const hit = long.find((l) => looksLikeCode(l.sample));
     if (!hit) return;
+    // Generated files that are not in a build folder look like this too, so it
+    // is medium unless the line also shows the marks of deliberate hiding.
+    const from = nthLineStart(text, hit.lineNo);
+    const hidden = obfuscationSigns(text.slice(from, from + Math.min(hit.length, 400_000))).signs;
+    let severity: Severity = hidden.length > 0 ? "high" : "medium";
+    if (auto) severity = raise(severity);
     emit({
       ...common,
       title: "One line of this file is thousands of characters of code",
-      severity: auto ? "critical" : "high",
+      severity,
       line: hit.lineNo,
       excerpt: `${hit.length} characters: ${hit.sample.slice(0, 160)}`,
-      why: "The rest of the file is ordinary hand-written code, but this one line holds a whole program that does not fit on any screen." + tail,
+      why:
+        "The rest of the file is ordinary code, but this one line holds a whole program that does not fit on any screen" +
+        (hidden.length > 0 ? `, and it ${listWords(hidden)}.` : ". Generated files look like this too.") +
+        tail,
       fix: "Run the line through a code formatter in a text editor (do not execute it) and read what it does.",
     });
   },
@@ -209,13 +224,14 @@ export const offscreenCode: Rule = {
 
 const HEX_NAME = /_0x[0-9a-f]{3,}/gi;
 const EVALUATOR = /\b(eval|Function)\s*\(/g;
-const DECODER = /\batob\s*\(|base64|fromCharCode|\bunescape\s*\(/i;
+// Decoding only: `.toString("base64")` encodes, and bundlers do that for source maps.
+const DECODER = /\batob\s*\(|\bfrom\s*\([^()\n]{0,200},\s*["'`]base64["'`]\s*\)|\bb64decode\b|fromCharCode|\bunescape\s*\(/;
 const BUILT_REQUIRE =
   /\brequire\s*\(\s*(?:["'`][^"'`\n]{0,40}["'`]\s*\+\s*["'`]|\[[^\]\n]{0,200}\]\s*\.\s*join|atob\b|String\s*\.\s*fromCharCode|Buffer\s*\.\s*from|unescape\b)/;
 const BACKDOOR_REQUIRE = /\bprocess\s*\.\s*mainModule\s*\.\s*require\b|\bmodule\s*\.\s*constructor\s*\.\s*_load\b|\bglobalThis\s*\[\s*["'`]req/;
 const ESCAPED_TEXT = /(\\x[4-7][0-9a-fA-F]){8,}|(\\u00[4-7][0-9a-fA-F]){8,}/;
 
-export const OBFUSCATION_PATTERNS: RegExp[] = [HEX_NAME, EVALUATOR, DECODER, BUILT_REQUIRE, BACKDOOR_REQUIRE, ESCAPED_TEXT];
+export const OBFUSCATION_PATTERNS: RegExp[] = [HEX_NAME, EVALUATOR, DECODER, BUILT_REQUIRE, BACKDOOR_REQUIRE, ESCAPED_TEXT, CODE_WORDS];
 
 /**
  * Plain-word signs that JavaScript was written to be unreadable.
@@ -247,9 +263,11 @@ export function obfuscationSigns(text: string, strongOnly = false): { signs: str
     }
   }
 
+  // Bundlers write `require('u' + 'rl')` into their own output to keep other
+  // bundlers from following it, so in build output only the other forms count.
   let built = -1;
-  eachLine(text, (line, lineNo) => {
-    if (BUILT_REQUIRE.test(line) || BACKDOOR_REQUIRE.test(line)) {
+  eachPiece(text, (line, lineNo) => {
+    if ((!strongOnly && BUILT_REQUIRE.test(line)) || BACKDOOR_REQUIRE.test(line)) {
       built = lineNo;
       return false;
     }
@@ -302,7 +320,9 @@ export const obfuscatedJs: Rule = {
 
 /** Files that only a program stealing logins or wallets has a reason to name. */
 const STEALER: [RegExp, string][] = [
-  [/\bLogin Data\b|\blogins\.json\b|\bkey[34]\.db\b|\bcookies\.sqlite\b|[\\/]Local Extension Settings\b|\bUser Data[\\/]+Default\b|Application Support[\\/]+(Google[\\/]+Chrome|BraveSoftware|Microsoft Edge)|\.config[\\/]+(google-chrome|BraveSoftware|chromium)\b/i, "your browser's saved logins and cookies"],
+  // These are exact file and folder names, so capitals matter: "login data" in a sentence is not one.
+  [/\bLogin Data\b|[\\/]Local Extension Settings\b|\bUser Data[\\/]+Default\b/, "your browser's saved logins and cookies"],
+  [/\blogins\.json\b|\bkey[34]\.db\b|\bcookies\.sqlite\b|Application Support[\\/]+(Google[\\/]+Chrome|BraveSoftware|Microsoft Edge)|\.config[\\/]+(google-chrome|BraveSoftware|chromium)\b/i, "your browser's saved logins and cookies"],
   [/\bwallet\.dat\b|\bexodus\.wallet\b|[\\/]\.?electrum[\\/]+wallets\b|\.config[\\/]+solana[\\/]+id\.json|\bnkbihfbeogaeaoehlefnkodbefgpgknn\b|\bbfnaelmomeimhlpmgjnjophhpkkoljpa\b|\bejbalbakoplchlghecdalmeeeajnimhm\b|\bfhbohimaelbohpjbbldcngcnapndodjp\b|\bhnfanknocfeofbddgcijnmhnfnkdnaad\b|\bibnejdfjmmkpcnlpebklmnkoeoihofec\b|\begjidjbpglichdcondbcbdnbeeppgdph\b|\baholpfdialjgjfhomihkjbmgjidlcdno\b|\bbhhhlbepdkbapadjdnnojkbgioiodbic\b/i, "cryptocurrency wallet files or wallet browser extensions"],
   [/\blogin\.keychain\b|\bkeychain-db\b|Library[\\/]+Keychains\b|\bsecurity\s+(find-generic-password|find-internet-password|dump-keychain)\b/i, "your macOS keychain"],
   [/\.(bash|zsh)_history\b|\.zhistory\b|\bConsoleHost_history\b/i, "your shell history"],
@@ -315,7 +335,10 @@ const CREDENTIALS: [RegExp, string][] = [
   [/(^|[\\/"'`\s~=(])\.(gnupg|netrc|git-credentials|pypirc)\b|\.docker[\\/]+config\.json\b/, "your saved passwords and signing keys"],
 ];
 
-export const SECRET_PATTERNS: RegExp[] = [...STEALER, ...CREDENTIALS].map(([re]) => re);
+/** TypeScript declaration files describe code; nothing in them runs. */
+const TYPE_DECLARATIONS = /\.d\.[cm]?ts$/i;
+
+export const SECRET_PATTERNS: RegExp[] = [...STEALER, ...CREDENTIALS, [TYPE_DECLARATIONS, ""] as [RegExp, string]].map(([re]) => re);
 
 export interface SecretHit {
   kind: "stealer" | "credentials";
@@ -351,10 +374,11 @@ export const secretPath: Rule = {
 
     const path = file.entry.path;
     const auto = autoRun(path);
-    const doc = isDoc(path);
+    const doc = isDoc(path) || isHtml(path);
     // Browser stores, wallets and keychains: high wherever they appear.
-    // Key and credential folders: medium in code, low in prose that only describes them.
-    let severity: Severity = first.hit.kind === "stealer" ? "high" : doc ? "low" : "medium";
+    // Key and credential folders: medium in code, low in prose that only
+    // describes them and in data files, which do not run.
+    let severity: Severity = first.hit.kind === "stealer" ? "high" : doc || isData(path) || TYPE_DECLARATIONS.test(path) ? "low" : "medium";
     if (auto) severity = raise(severity);
     emit({
       title: `File refers to ${first.hit.what}`,

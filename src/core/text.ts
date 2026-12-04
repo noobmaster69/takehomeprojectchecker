@@ -124,3 +124,23 @@ export function eachLine(text: string, fn: (line: string, lineNo: number, fullLe
     lineNo++;
   }
 }
+
+/**
+ * Like eachLine, but a line longer than MAX_LINE is handed over in pieces that
+ * overlap, so a pattern still gets to see all of it. For checks where "it is
+ * somewhere on a very long line" must not be a hiding place.
+ */
+export function eachPiece(text: string, fn: (piece: string, lineNo: number) => boolean | void, overlap = 200): void {
+  let start = 0;
+  let lineNo = 1;
+  while (start <= text.length) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = text.length;
+    for (let at = start; ; at += MAX_LINE - overlap) {
+      if (fn(text.slice(at, Math.min(end, at + MAX_LINE)), lineNo) === false) return;
+      if (at + MAX_LINE >= end) break;
+    }
+    start = end + 1;
+    lineNo++;
+  }
+}

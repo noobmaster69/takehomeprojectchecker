@@ -6,7 +6,46 @@ import type { Rule, Severity } from "../core/types.ts";
 const INSTALL_SCRIPTS = ["preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare"];
 
 /** Common, boring install scripts. Still reported, at low severity. */
-const WELL_KNOWN = /^(husky( install)?|patch-package|lefthook install|simple-git-hooks|node-gyp rebuild|prisma generate|ngcc|nuxt prepare|is-ci \|\| husky( install)?|npx only-allow (pnpm|yarn|npm|bun))$/;
+const WELL_KNOWN =
+  /^(husky( install)?|patch-package|(npx )?lefthook install|simple-git-hooks|node-gyp rebuild|node-gyp-build|prebuild-install( [\w=. -]{0,80})?|node-pre-gyp install( --fallback-to-build)?|prisma generate|ngcc|nuxt prepare|nuxi prepare|svelte-kit sync|is-ci \|\| husky( install)?|npx only-allow (pnpm|yarn|npm|bun)|opencollective-postinstall|tsc( -b| --build)?( -p [\w./-]{1,60})?|tshy|ts-patch install( -s)?|electron-builder install-app-deps|lerna bootstrap|pod-install)$/;
+
+/** Clearing out a build folder inside the project before building. */
+const CLEAN = /^(?:rimraf|del-cli|del|rm -rf|rm -fr)((?: [\w@][\w./@-]{0,60}){1,6})$/;
+
+/** `npm run build` and friends: the script that really runs is another one in the same file. */
+const DELEGATES = /^(?:npm run|npm run-script|yarn run|yarn|pnpm run|pnpm|bun run)\s+([\w:.-]{1,60})$/;
+
+/** "Only in a git checkout" and "never fail the install" wrappers around a command. */
+const GIT_GUARD = /^if \[ -d \.git \]; then (.{1,200}?);? fi$/;
+const NEVER_FAIL = / ?\|\| ?(true|exit 0)$/;
+
+export const NPM_PATTERNS: RegExp[] = [WELL_KNOWN, CLEAN, DELEGATES, GIT_GUARD, NEVER_FAIL];
+
+const steps = (cmd: string): string[] => cmd.slice(0, 4000).split("&&").slice(0, 20).map((part) => part.trim());
+
+/**
+ * The commands an install script ends up running: `a && b` is two commands, and
+ * a command that only calls another script is replaced by that script (one level).
+ */
+function resolve(cmd: string, scripts: Record<string, unknown>): { parts: string[]; via: string[] } {
+  const via: string[] = [];
+  const parts = steps(cmd).flatMap((part) => {
+    const target = DELEGATES.exec(part)?.[1];
+    const other = target === undefined ? undefined : scripts[target];
+    if (target === undefined || typeof other !== "string" || other.trim() === "") return [part];
+    via.push(target);
+    return steps(other);
+  });
+  return { parts, via };
+}
+
+/** Is this one step a recognised, boring command? */
+function boring(part: string): boolean {
+  const s = part.slice(0, 300).replace(GIT_GUARD, "$1").trim().replace(NEVER_FAIL, "").trim();
+  if (WELL_KNOWN.test(s)) return true;
+  const clean = CLEAN.exec(s);
+  return clean !== null && !clean[1].includes("..");
+}
 
 export const npmInstallScripts: Rule = {
   id: "install/npm-lifecycle-script",
@@ -29,10 +68,12 @@ export const npmInstallScripts: Rule = {
       const cmd = scripts[name];
       if (typeof cmd !== "string" || cmd.trim() === "") continue;
 
-      const reasons = suspicion(cmd);
+      // Judge what really runs: the command itself and any script it hands over to.
+      const { parts, via } = resolve(cmd, scripts);
+      const reasons = [...new Set([cmd, ...parts].flatMap((c) => suspicion(c)))];
       let severity: Severity = "medium";
       if (reasons.length > 0) severity = "critical";
-      else if (WELL_KNOWN.test(cmd.trim())) severity = "low";
+      else if (parts.every(boring)) severity = "low";
 
       emit({
         title: `"${name}" script runs during install`,
@@ -41,10 +82,10 @@ export const npmInstallScripts: Rule = {
         gate: "none",
         path: file.entry.path,
         line: lineOfKey(text, name),
-        excerpt: cmd,
+        excerpt: via.length > 0 && reasons.length > 0 ? `${cmd}   (which runs: ${parts.join(" && ")})` : cmd,
         why:
           `Your package manager runs this by itself when you install dependencies` +
-          (reasons.length ? `, and it ${reasons.join(", ")}.` : "."),
+          (reasons.length ? `, and it ${reasons.join(", ")}.` : via.length > 0 ? `. It hands over to the “${via.join("”, “")}” script in the same file.` : "."),
         fix: "Read what the command does first, or install with scripts off: `npm install --ignore-scripts`.",
       });
     }

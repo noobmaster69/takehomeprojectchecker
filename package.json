@@ -2,7 +2,6 @@
   "name": "takehome-check",
   "version": "0.1.0",
   "description": "Lists everything in a take-home coding project that would run by itself, and when, without running any of it.",
-  "license": "MIT",
   "private": true,
   "type": "module",
   "bin": {

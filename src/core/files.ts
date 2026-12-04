@@ -14,6 +14,8 @@ const MAKE_NAMES = new Set(["makefile", "gnumakefile", "justfile", "rakefile", "
 export const isJs = (p: string): boolean => JS_EXT.has(extOf(p));
 export const isScript = (p: string): boolean => SCRIPT_EXT.has(extOf(p)) || MAKE_NAMES.has(base(p).toLowerCase()) || extOf(p) === "mk";
 export const isSourceCode = (p: string): boolean => SOURCE_EXT.has(extOf(p)) || isScript(p);
+/** Web pages of documentation: data by format, prose by content. */
+export const isHtml = (p: string): boolean => extOf(p) === "html" || extOf(p) === "htm";
 export const isDoc = (p: string): boolean => DOC_EXT.has(extOf(p)) || /^(readme|instructions|setup|install|getting[-_ ]?started|contributing)$/i.test(base(p));
 export const isData = (p: string): boolean => DATA_EXT.has(extOf(p));
 export const isDockerfile = (p: string): boolean => /^(dockerfile|containerfile)(\..+)?$|\.dockerfile$/i.test(base(p));
@@ -39,7 +41,8 @@ export interface AutoRun {
 }
 
 const EDITOR_CONFIG = /^(\.eslintrc|eslint\.config|\.prettierrc|prettier\.config|tailwind\.config|postcss\.config|\.stylelintrc|stylelint\.config|babel\.config|\.babelrc|jest\.config|vitest\.config|vitest\.workspace)\.[cm]?[jt]s$/i;
-const BUILD_CONFIG = /^(vite|webpack|rollup|next|nuxt|svelte|astro|metro|remix|esbuild|tsup|rspack|gatsby-(config|node)|karma\.conf|protractor\.conf|playwright|cypress|wdio\.conf|hardhat|truffle-config|commitlint|lint-staged|gulpfile|gruntfile)(\.config)?(\.babel)?\.[cm]?[jt]s$/i;
+// "rollup.config.js" is configuration; "rollup.js" is just a file with that name.
+const BUILD_CONFIG = /^((vite|vitest|webpack|rollup|next|nuxt|svelte|astro|metro|remix|esbuild|tsup|rspack|playwright|cypress|hardhat|commitlint|lint-staged|tsdown|rolldown)\.config(\.[a-z]{1,12})?|gatsby-(config|node)|karma\.conf|protractor\.conf|wdio\.conf|truffle-config|truffle|gulpfile(\.babel)?|gruntfile)\.[cm]?[jt]s$/i;
 const TEST_SETUP = /^(conftest\.py|jest\.setup\.[cm]?[jt]s|setup-?tests?\.[cm]?[jt]sx?|vitest\.setup\.[cm]?[jt]s)$/i;
 
 export const AUTORUN_PATTERNS: RegExp[] = [EDITOR_CONFIG, BUILD_CONFIG, TEST_SETUP];

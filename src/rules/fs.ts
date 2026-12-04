@@ -144,8 +144,10 @@ export const clickableExecutable: TreeRule = {
 
 // --- names built to mislead ---------------------------------------------------
 
+// Source extensions (.js, .sh, .py) are left out: "logo.png.js" and
+// "iterator.zip.js" are ordinary module names in a code project.
 const DOCUMENT_THEN_PROGRAM =
-  /\.(pdf|docx?|xlsx?|pptx?|txt|rtf|jpe?g|png|gif|csv|zip)\.(exe|scr|com|pif|bat|cmd|ps1|vbs|vbe|js|jse|wsf|hta|lnk|msi|jar|command|sh|app|desktop|url)$/i;
+  /\.(pdf|docx?|xlsx?|pptx?|txt|rtf|jpe?g|png|gif|csv|zip)\.(exe|scr|com|pif|bat|cmd|ps1|vbs|vbe|jse|wsf|hta|lnk|msi|jar|command|app|desktop|url)$/i;
 
 export const NAME_PATTERNS: RegExp[] = [DOCUMENT_THEN_PROGRAM];
 

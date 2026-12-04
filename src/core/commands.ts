@@ -54,11 +54,20 @@ export const SUSPICIOUS: [RegExp, string][] = [
   [/\b(curl|wget|Invoke-WebRequest|iwr)\b/i, "downloads something"],
   [/\b(node|bun|deno)\s+(-e|--eval|-p|--print)\b/, "runs inline JavaScript"],
   [/\bpython3?\s+-c\b/, "runs inline Python"],
-  [/\|\s*(sh|bash|zsh|node|python3?)\b/, "pipes text into an interpreter"],
+  // One pipe, not "||", and the interpreter itself, not "node-gyp".
+  [/(?:^|[^|])\|\s*(sh|bash|zsh|node|python[\d.]{0,6})(?![-\w])/, "pipes text into an interpreter"],
   [/\b(base64|atob|eval|fromCharCode)\b/, "decodes or evaluates hidden text"],
   [/\b(powershell|pwsh|cmd(\.exe)?\s+\/c|osascript)\b/i, "starts a system shell"],
   [/\bnohup\b|&\s*$|\bdisown\b|\bstart\s+\/b\b/i, "keeps running in the background"],
 ];
+
+/**
+ * `node -e "try{require('./postinstall')}catch(e){}"`: the long-standing way to
+ * run a local script only if it exists (core-js and many others ship it). It is
+ * no more hidden than `node ./postinstall`, so it is read as that.
+ */
+const GUARDED_REQUIRE =
+  /\bnode\s+(?:-e|--eval)\s+(["'])\s*try\s*\{\s*require\(\s*(["'])(\.{1,2}\/[\w./-]{1,100})\2\s*\);?\s*\}\s*catch\s*(?:\(\s*\w{0,10}\s*\))?\s*\{\s*\}\s*\1/;
 
 /**
  * Plain-word reasons this command deserves suspicion. Empty when there are none.
@@ -66,7 +75,7 @@ export const SUSPICIOUS: [RegExp, string][] = [
  * scripts to live (".claude" for a Claude hook), so a script there is no sign.
  */
 export function suspicion(cmd: string, ownFolders: readonly string[] = []): string[] {
-  const s = cmd.length > MAX_COMMAND ? cmd.slice(0, MAX_COMMAND) : cmd;
+  const s = (cmd.length > MAX_COMMAND ? cmd.slice(0, MAX_COMMAND) : cmd).replace(GUARDED_REQUIRE, "node $3");
   const out = SUSPICIOUS.filter(([c]) => c.test(s)).map(([, label]) => label);
   if (runsHiddenFile(s, ownFolders)) out.push("runs a file from a hidden folder");
   if (cmd.length > MAX_COMMAND) out.push("is far too long to read at a glance");
@@ -91,12 +100,16 @@ const PS_FETCH = /\b(downloadstring|downloadfile|downloaddata|iwr|irm|invoke-web
 const PS_NAME = /\b(powershell|pwsh)(\.exe)?\b/i;
 const PS_FLAG = /\s-(e[a-z]{0,13})\s+["']?[A-Za-z0-9+/=]{20}/i;
 const OSASCRIPT = /\bosascript\s+-e\b/;
-const OSASCRIPT_REACH = /\b(do shell script|with administrator privileges|hidden answer|password|keystroke)\b/i;
+const OSASCRIPT_REACH = /\b(do shell script|do script|with administrator privileges|hidden answer|password|keystroke)\b/i;
+const OSASCRIPT_NOTIFY = /\bosascript\s+-e\s+["']\s*display notification\b/;
+const DASH_E = /\s-e\s/g;
+// The target of a Markdown link: "[NVM](https://...)" names a page, it is not part of the command.
+const MARKDOWN_LINK = /\]\(https?:\/\/[^\s)]{1,300}\)/g;
 const WINDOWS_FETCH_AND_RUN = /\bmshta(\.exe)?\s+["']?(https?:|javascript:|vbscript:)|\bcertutil(\.exe)?\s+-urlcache\b|\bbitsadmin(\.exe)?\s+\/transfer\b/i;
 const URL = /https?:\/\/[^\s"'`<>)|\\]+/gi;
 
 export const PIPE_PATTERNS: RegExp[] = [
-  DOWNLOADER, PIPE_INTO, SUBSTITUTED, INTERPRETER, PS_EVAL, PS_FETCH, PS_NAME, PS_FLAG, OSASCRIPT, OSASCRIPT_REACH, WINDOWS_FETCH_AND_RUN, URL,
+  DOWNLOADER, PIPE_INTO, SUBSTITUTED, INTERPRETER, PS_EVAL, PS_FETCH, PS_NAME, PS_FLAG, OSASCRIPT, OSASCRIPT_REACH, OSASCRIPT_NOTIFY, DASH_E, MARKDOWN_LINK, WINDOWS_FETCH_AND_RUN, URL, GUARDED_REQUIRE,
 ];
 
 /**
@@ -110,7 +123,8 @@ const KNOWN_INSTALLERS: [host: string, pathPrefix?: string][] = [
   ["get.sdkman.io"], ["deno.land", "/install"], ["deno.land", "/x/install"], ["fnm.vercel.app", "/install"],
   ["get.volta.sh"], ["mise.run"], ["get.helm.sh"], ["get.rvm.io"], ["bootstrap.pypa.io"], ["pyenv.run"],
   ["sh.brew.sh"], ["nixos.org", "/nix/install"], ["get.k3s.io"], ["tailscale.com", "/install.sh"],
-  ["raw.githubusercontent.com", "/nvm-sh/nvm/"], ["raw.githubusercontent.com", "/Homebrew/install/"],
+  ["raw.githubusercontent.com", "/nvm-sh/nvm/"], ["raw.githubusercontent.com", "/creationix/nvm/"], ["raw.githubusercontent.com", "/Homebrew/install/"],
+  ["www.npmjs.com", "/install.sh"],
   ["raw.githubusercontent.com", "/ohmyzsh/ohmyzsh/"], ["raw.githubusercontent.com", "/pyenv/pyenv-installer/"],
   ["raw.githubusercontent.com", "/helm/helm/"], ["raw.githubusercontent.com", "/golangci/golangci-lint/"],
   ["raw.githubusercontent.com", "/rbenv/rbenv-installer/"],
@@ -168,7 +182,7 @@ export function fetchAndRun(line: string): PipeHit | undefined {
   }
   if (!what && PS_EVAL.test(line) && PS_FETCH.test(line)) what = "downloads something and runs it in PowerShell";
   if (what) {
-    const addresses = [...line.matchAll(URL)].map((m) => m[0]);
+    const addresses = [...line.replace(MARKDOWN_LINK, "] ").matchAll(URL)].map((m) => m[0]);
     return { what, wellKnown: addresses.length > 0 && addresses.every(isKnownInstaller), concealed: false, fetches: true };
   }
 
@@ -181,9 +195,13 @@ export function fetchAndRun(line: string): PipeHit | undefined {
   if (OSASCRIPT.test(line)) {
     // Honest scripts use one-line AppleScript for notifications and window
     // focus. Asking for a password or running a shell from it is another matter.
-    return OSASCRIPT_REACH.test(line)
-      ? { what: "runs inline AppleScript that asks for a password, types keys or runs shell commands", wellKnown: false, concealed: true, fetches: false }
-      : { what: "runs inline AppleScript, which can drive other apps on your Mac", wellKnown: false, concealed: false, fetches: false };
+    if (OSASCRIPT_REACH.test(line)) {
+      return { what: "runs inline AppleScript that asks for a password, types keys or runs shell commands", wellKnown: false, concealed: true, fetches: false };
+    }
+    // A desktop notification is the everyday use and does nothing else
+    // (as long as it is the only script on the line).
+    if (OSASCRIPT_NOTIFY.test(line) && [...line.matchAll(DASH_E)].length === 1) return undefined;
+    return { what: "runs inline AppleScript, which can drive other apps on your Mac", wellKnown: false, concealed: false, fetches: false };
   }
   return undefined;
 }

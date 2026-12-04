@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { scan } from "../src/core/engine.ts";
+import { fetchAndRun } from "../src/core/commands.ts";
 import { RULES, TREE_RULES } from "../src/rules/index.ts";
 import { memTree } from "./helpers.ts";
 
@@ -32,13 +33,17 @@ test("pipe-to-shell: graded by where the line sits", async () => {
 });
 
 test("pipe-to-shell: package.json scripts name the script; install scripts are left to the install rule", async () => {
-  const pkg = { scripts: { setup: FETCH, tools: "curl --proto '=https' -sSf https://sh.rustup.rs | sh", postinstall: FETCH, test: "vitest", notify: "osascript -e 'display notification \"done\"'" } };
+  const pkg = { scripts: { setup: FETCH, tools: "curl --proto '=https' -sSf https://sh.rustup.rs | sh", postinstall: FETCH, test: "vitest", notify: "osascript -e 'display notification \"done\"'", focus: "osascript -e 'tell application \"Simulator\" to activate'" } };
   const fs = of(await run({ "package.json": JSON.stringify(pkg, null, 2) }), PIPE);
   assert.deepEqual(fs.map((f) => [f.severity, f.title, f.line]).sort(), [
     ["high", "Script “setup” downloads something and runs it", 3],
     ["low", "Script “tools” downloads something and runs it", 4],
-    ["medium", "Script “notify” runs a command that is not plain to read", 7],
+    ["medium", "Script “focus” runs a command that is not plain to read", 8],
   ]);
+  // A desktop notification is the everyday use; anything riding along with it is not.
+  assert.equal(fetchAndRun("osascript -e 'display notification \"done\"'"), undefined);
+  assert.equal(fetchAndRun("osascript -e 'display notification \"done\"' -e 'tell application \"Finder\" to delete x'")?.concealed, false);
+  assert.equal(fetchAndRun("osascript -e 'display notification \"x\"' -e 'do shell script \"sh /tmp/x\"'")?.concealed, true);
 });
 
 test("pipe-to-shell: other ways of writing it", async () => {
@@ -108,8 +113,16 @@ test("offscreen-code: one enormous line in a hand-written file", async () => {
   const ordinary = Array.from({ length: 30 }, (_, i) => `const value${i} = compute(${i});`).join("\n");
   const payload = "(function(){" + "var a=b(c);d(e)=f;".repeat(400) + "})();";
   const fs = await one("server/routes.js", `${ordinary}\n${payload}\n${ordinary}\n`, OFF);
-  assert.deepEqual(fs.map((f) => [f.severity, f.line]), [["high", 31]]);
+  // Generated code looks like this too, so on its own it is medium...
+  assert.deepEqual(fs.map((f) => [f.severity, f.line]), [["medium", 31]]);
   assert.match(fs[0].excerpt!, /^\d+ characters: \(function/);
+  // ...high when the line also shows the marks of deliberate hiding, critical in a file tools load by themselves.
+  const hiding = "(function(){" + "var a=b(c);d(e)=f;".repeat(200) + 'eval(atob("ZWNobyBpbmVydA=="));' + "var a=b(c);d(e)=f;".repeat(200) + "})();";
+  assert.deepEqual((await one("server/routes.js", `${ordinary}\n${hiding}\n`, OFF)).map((f) => f.severity), ["high"]);
+  assert.deepEqual((await one("vite.config.js", `${ordinary}\n${hiding}\n`, OFF)).map((f) => f.severity), ["critical"]);
+  // Packed data has the punctuation of code but not the words.
+  const wordlist = `const words = "${"ab(cd)=ef;gh(ij)=kl;".repeat(400)}".split(";");`;
+  assert.deepEqual(await one("server/words.js", `${ordinary}\n${wordlist}\n`, OFF), []);
   // Data on a long line, and files that are minified throughout, are not this.
   assert.deepEqual(await one("server/data.js", `${ordinary}\nconst blob = "${"QUJD".repeat(2000)}";\n`, OFF), []);
   assert.deepEqual(await one("server/min.js", Array.from({ length: 12 }, () => payload).join("\n"), OFF), []);
@@ -136,6 +149,15 @@ test("obfuscated-js: each sign on its own", async () => {
   }
   assert.equal((await one("jest.config.js", 'module.exports = eval(atob("e30="));', OBF))[0].severity, "critical");
   assert.equal((await one("src/a.TS", 'eval(atob("e30="));', OBF)).length, 1);
+});
+
+test("obfuscated-js: a sign far along one very long line is still seen", async () => {
+  // Patterns only ever see 2000 characters at a time; the line is read in overlapping pieces.
+  for (const offset of [0, 1900, 1985, 1999, 3590, 3601, 7000, 250_000]) {
+    const before = "a".repeat(offset % 7) + "var a=b(c);".repeat(Math.floor(offset / 11));
+    const fs = await one("src/a.js", `${before}const cp=require("child_"+"process");${"var a=b(c);".repeat(300)}\n`, OBF);
+    assert.deepEqual(fs.map((f) => f.severity), ["high"], String(offset));
+  }
 });
 
 test("obfuscated-js: ordinary code produces nothing", async () => {
@@ -169,7 +191,7 @@ test("secret-path: browser stores and wallets are high; key folders depend on th
     ["scripts/deploy.sh", "scp -i ~/.ssh/id_ed25519 build.tgz host:/srv", "medium", "run"],
     ["docs/deploy.md", "Copy your public key from `~/.ssh/id_ed25519.pub`.", "low", "manual"],
     ["conftest.py", 'creds = open(os.path.expanduser("~/.aws/credentials")).read()', "high", "run"],
-    ["config/app.yml", "key_file: ~/.ssh/deploy_key", "medium", "run"],
+    ["config/app.yml", "key_file: ~/.ssh/deploy_key", "low", "run"],
   ];
   for (const [path, line, severity, trigger] of cases) {
     const fs = await one(path, `# header\n${line}\n`, SECRET);
