@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="__CSP__">
+<title>Take-home project checker</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
+  #drop { display: block; border: 2px dashed currentColor; border-radius: 12px; padding: 2.5rem 1rem; text-align: center; cursor: pointer; }
+  .finding { border-left: 4px solid; margin: 0.75rem 0; padding: 0.25rem 0.9rem; }
+  .finding h3 { font-size: 1rem; margin: 0.4rem 0; }
+  .finding pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 0.5rem; background: rgb(127 127 127 / 0.15); }
+  .sev { text-transform: uppercase; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; }
+  .critical, .high { border-color: #c62828; } .medium { border-color: #b26a00; } .low, .info { border-color: #607d8b; }
+  .where { font-size: 0.85rem; opacity: 0.75; overflow-wrap: anywhere; } .fix { font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Take-home project checker</h1>
+  <p>Drop the .zip you were sent, before you unpack it or open it in an editor. You get a list of everything in it that would run by itself, and when.</p>
+  <p>The file never leaves this page. The page is blocked from making network requests, and it works offline.</p>
+  <label id="drop" tabindex="0">Drop a .zip here, or click to choose one
+    <input id="pick" type="file" accept=".zip,application/zip" hidden>
+  </label>
+  <p id="status" role="status" aria-live="polite"></p>
+  <div id="report"></div>
+</main>
+<script>__MAIN__</script>
+</body>
+</html>

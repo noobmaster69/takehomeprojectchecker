@@ -1,0 +1,24 @@
+{
+  "name": "takehome-check",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "check": "node src/cli.ts",
+    "build:web": "node scripts/build-web.mjs",
+    "verify": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "jsonc-parser": "3.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}
