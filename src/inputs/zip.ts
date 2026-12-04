@@ -1,10 +1,11 @@
-import type { Entry, Tree } from "../core/types.ts";
+import type { ArchiveEntry, Entry, Tree } from "../core/types.ts";
 
 const SIG_EOCD = 0x06054b50; // end of central directory
 const SIG_CEN = 0x02014b50; // central directory file header
 const SIG_LOC = 0x04034b50; // local file header
 
 interface ZipEntry extends Entry {
+  rawName: string;
   method: number;
   compSize: number;
   locOffset: number;
@@ -67,7 +68,8 @@ export async function zipTree(
       fileType === 0o120000 ? "symlink" : rawName.endsWith("/") || fileType === 0o040000 ? "dir" : "file";
 
     entries.push({
-      path: rawName.replace(/\/+$/, ""), // keep "..", leading "/", backslashes: a rule reports them
+      rawName,
+      path: stripTrailingSlashes(rawName), // keep "..", leading "/", backslashes: a rule reports them
       kind,
       size,
       mode: unixMode === undefined ? undefined : unixMode & 0o7777,
@@ -82,10 +84,45 @@ export async function zipTree(
   // If a name appears twice, extraction tools disagree on which copy wins.
   // We read the last one; a tree rule reports the duplicate.
   const byPath = new Map<string, ZipEntry>();
-  for (const e of entries) byPath.set(e.path, e);
+  const archive: ArchiveEntry[] = [];
+  for (const e of entries) {
+    archive.push({
+      rawName: e.rawName,
+      path: e.path,
+      kind: e.kind,
+      compressedSize: e.compSize,
+      statedSize: e.size,
+      duplicate: byPath.has(e.path),
+      mismatch: localHeaderMismatch(e),
+    });
+    byPath.set(e.path, e);
+  }
+
+  /**
+   * Each entry also carries its own header in front of its data. Extraction
+   * tools trust the directory; some scanners and some streaming unpackers
+   * trust this one. Where the two disagree, different tools see different files.
+   */
+  function localHeaderMismatch(e: ZipEntry): string | undefined {
+    const loc = e.locOffset;
+    if (loc + 30 > buf.length || dv.getUint32(loc, true) !== SIG_LOC) return "its own header is missing or corrupt";
+    const flags = dv.getUint16(loc + 6, true);
+    const nameLen = dv.getUint16(loc + 26, true);
+    const localName = utf8.decode(buf.subarray(loc + 30, loc + 30 + nameLen));
+    if (localName !== e.rawName) return `the entry's own header names it "${localName.slice(0, 120)}"`;
+    if (dv.getUint16(loc + 8, true) !== e.method) return "the two headers give different compression methods";
+    // With flag bit 3 the sizes follow the data and the header holds zeros.
+    if ((flags & 8) === 0) {
+      if (dv.getUint32(loc + 18, true) !== e.compSize || dv.getUint32(loc + 22, true) !== e.size) {
+        return "the two headers give different sizes";
+      }
+    }
+    return undefined;
+  }
 
   async function readEntry(e: ZipEntry, maxBytes: number): Promise<Uint8Array> {
     if (e.encrypted) throw new Error("entry is password-protected");
+    if (e.compSize === 0xffffffff || e.locOffset === 0xffffffff) throw new Error("zip64 entries are not supported yet");
     const loc = e.locOffset;
     if (loc + 30 > buf.length || dv.getUint32(loc, true) !== SIG_LOC) throw new Error("corrupt zip local header");
     const start = loc + 30 + dv.getUint16(loc + 26, true) + dv.getUint16(loc + 28, true);
@@ -109,12 +146,20 @@ export async function zipTree(
   return {
     source,
     entries,
+    archive: { format: "zip", entries: archive },
     async read(path, maxBytes) {
       const e = byPath.get(path);
       if (!e || e.kind !== "file") throw new Error(`not a regular file: ${path}`);
       return readEntry(e, maxBytes);
     },
   };
+}
+
+/** Drop trailing "/" without a pattern (a name of 65,535 slashes must not be slow). */
+function stripTrailingSlashes(name: string): string {
+  let end = name.length;
+  while (end > 0 && name.charCodeAt(end - 1) === 47) end--;
+  return name.slice(0, end);
 }
 
 /**

@@ -1,8 +1,17 @@
 {
   "name": "takehome-check",
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "Lists everything in a take-home coding project that would run by itself, and when, without running any of it.",
+  "license": "MIT",
   "private": true,
   "type": "module",
+  "bin": {
+    "takehome-check": "dist/takehome-check.cjs"
+  },
+  "files": [
+    "dist/takehome-check.cjs",
+    "dist/takehome-check.html"
+  ],
   "engines": {
     "node": ">=24"
   },
@@ -11,10 +20,17 @@
     "typecheck": "tsc --noEmit",
     "check": "node src/cli.ts",
     "build:web": "node scripts/build-web.mjs",
+    "build:cli": "node scripts/build-cli.mjs",
+    "build": "npm run build:web && npm run build:cli",
+    "sample": "node scripts/make-sample.mjs",
+    "stress": "node scripts/stress.mjs",
+    "fp": "node scripts/fp-run.mjs",
     "verify": "npm run typecheck && npm test"
   },
   "dependencies": {
-    "jsonc-parser": "3.3.1"
+    "jsonc-parser": "3.3.1",
+    "smol-toml": "1.9.1",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
     "@types/node": "24.19.4",

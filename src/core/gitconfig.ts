@@ -31,8 +31,18 @@ export function parseGitConfig(text: string): GitConfigEntry[] {
   for (let i = 0; i < lines.length; i++) {
     let raw = lines[i];
     const lineNo = i + 1;
-    // A trailing backslash continues the value on the next line.
-    while (raw.endsWith("\\") && i + 1 < lines.length) raw = raw.slice(0, -1) + lines[++i];
+    // A trailing backslash continues the value on the next line. (Two of them
+    // are an escaped backslash, not a continuation.) The pieces are joined once:
+    // appending in a loop is quadratic on a file made only of continuations.
+    if (continues(raw) && i + 1 < lines.length) {
+      const parts: string[] = [];
+      while (continues(raw) && i + 1 < lines.length) {
+        parts.push(raw.slice(0, -1));
+        raw = lines[++i];
+      }
+      parts.push(raw);
+      raw = parts.join("");
+    }
     const line = raw.trim();
     if (line === "" || line.startsWith("#") || line.startsWith(";")) continue;
 
@@ -55,6 +65,13 @@ export function parseGitConfig(text: string): GitConfigEntry[] {
     pushPair(line, lineNo);
   }
   return out;
+}
+
+/** True when the line ends in an odd number of backslashes. */
+function continues(line: string): boolean {
+  let n = 0;
+  while (n < line.length && line.charCodeAt(line.length - 1 - n) === 92) n++;
+  return n % 2 === 1;
 }
 
 /** Strip an unquoted trailing comment, then the quotes and escapes. */

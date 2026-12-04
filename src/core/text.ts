@@ -71,3 +71,56 @@ export const under = (p: string, suffix: string): boolean => {
 /** True when one of the path segments equals `segment`. */
 export const hasSegment = (p: string, segment: string): boolean =>
   ("/" + p + "/").toLowerCase().includes("/" + segment.toLowerCase() + "/");
+
+/** Folder part of a path ("" for a top-level entry). */
+export const dirOf = (p: string): string => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+
+/** Lower-cased extension without the dot ("" when there is none). */
+export const extOf = (p: string): string => {
+  const name = base(p);
+  const dot = name.lastIndexOf(".");
+  return dot <= 0 ? "" : name.slice(dot + 1).toLowerCase();
+};
+
+/**
+ * Line numbers for many offsets in one text. `lineAt` walks the text on every
+ * call; inside a loop over items the sender controls that is quadratic. This
+ * indexes the newlines once and then answers each offset by binary search.
+ */
+export function lineCounter(text: string): (index: number) => number {
+  let starts: number[] | undefined;
+  return (index) => {
+    if (!starts) {
+      starts = [0];
+      for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
+    }
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= index) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+}
+
+/** Longest stretch of one line a pattern is ever run against. */
+export const MAX_LINE = 2000;
+
+/**
+ * Call `fn` for each line, cut to MAX_LINE characters. Returning false stops.
+ * Content checks go through here so no pattern ever sees an unbounded line.
+ */
+export function eachLine(text: string, fn: (line: string, lineNo: number, fullLength: number) => boolean | void): void {
+  let start = 0;
+  let lineNo = 1;
+  while (start <= text.length) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = text.length;
+    const stop = Math.min(end, start + MAX_LINE);
+    if (fn(text.slice(start, stop), lineNo, end - start) === false) return;
+    start = end + 1;
+    lineNo++;
+  }
+}

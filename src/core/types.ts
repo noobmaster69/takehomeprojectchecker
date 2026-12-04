@@ -35,10 +35,33 @@ export interface Entry {
   linkTarget?: string;
 }
 
+/** One entry exactly as an archive's directory lists it, before any cleanup. */
+export interface ArchiveEntry {
+  /** Name as stored. May hold "..", a leading "/", backslashes or a NUL byte. */
+  rawName: string;
+  /** The Entry.path this entry was given. */
+  path: string;
+  kind: Entry["kind"];
+  compressedSize: number;
+  /** The size the archive claims the entry expands to. Written by the sender. */
+  statedSize: number;
+  /** True when an earlier entry has exactly the same path. */
+  duplicate: boolean;
+  /** Set when the entry's own header disagrees with the archive's directory. */
+  mismatch?: string;
+}
+
+/** Facts only an archive reader knows. Absent for a folder on disk. */
+export interface ArchiveInfo {
+  format: "zip";
+  entries: ArchiveEntry[];
+}
+
 /** A read-only view of the thing being scanned. Directory, zip and tar all produce one. */
 export interface Tree {
   source: string;
   entries: Entry[];
+  archive?: ArchiveInfo;
   /** Returns at most maxBytes from the start of the file. Never follows symlinks. */
   read(path: string, maxBytes: number): Promise<Uint8Array>;
 }
@@ -66,7 +89,11 @@ export interface FileCtx {
   text(): Promise<string>;
 }
 
-export type Emit = (finding: Omit<Finding, "ruleId">) => void;
+/**
+ * Report a finding. Returns false once this rule has reported so many that the
+ * engine has stopped keeping them; a rule looping over many items may stop then.
+ */
+export type Emit = (finding: Omit<Finding, "ruleId">) => boolean;
 
 /** A rule that inspects one file at a time. */
 export interface Rule {
