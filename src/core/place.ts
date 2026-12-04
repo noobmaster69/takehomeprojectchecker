@@ -85,6 +85,12 @@ export function mentions(instructions: string, dir: string): boolean {
   const d = dir.toLowerCase();
   if (d === "" || instructions === "") return false;
   if (d.includes("/")) return instructions.includes(d) || instructions.includes(d.replaceAll("/", "\\"));
-  // A one-word folder ("tests") appears in prose everywhere; "cd tests" does not.
-  return [`cd ${d}`, `cd ./${d}`, `cd "${d}`, `cd '${d}`, `cd .\\${d}`].some((s) => instructions.includes(s));
+  // A one-word folder ("tests") appears in prose everywhere ("run the tests").
+  // Naming it as a folder, or as somewhere to go, does not.
+  const asFolder = [
+    `cd ${d}`, `cd ./${d}`, `cd "${d}`, `cd '${d}`, `cd .\\${d}`,
+    `\`${d}\``, `\`${d}/`, `\`./${d}`, ` ${d}/`, `(${d}/`, `"${d}/`, `./${d}/`,
+    `${d} folder`, `${d} directory`, `folder ${d}`, `directory ${d}`, `open ${d}`, `code ${d}`,
+  ];
+  return asFolder.some((s) => instructions.includes(s));
 }

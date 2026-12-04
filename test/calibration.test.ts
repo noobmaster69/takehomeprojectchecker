@@ -44,9 +44,17 @@ test("place: only instructions that send you into a folder count as mentioning i
   const text = "run the tests with npm test.\nthen cd examples/with-docker and run docker compose up.\nfor the demo: cd demo && npm install\n";
   assert.equal(mentions(text, "examples/with-docker"), true);
   assert.equal(mentions(text, "demo"), true);
-  assert.equal(mentions(text, "tests"), false); // the word appears, the instruction to go there does not
+  assert.equal(mentions(text, "tests"), false); // the word appears, the folder is not named
   assert.equal(mentions(text, "examples/other"), false);
   assert.equal(mentions("", "demo"), false);
+  // A one-word folder counts when it is named as a folder or as somewhere to go.
+  for (const line of ["open the `template` folder in vs code.", "start in template/ and run npm install.", "open template in your editor", "the template folder holds the starter app", "run `code template`", "see ./template/readme.md"]) {
+    assert.equal(mentions(line, "template"), true, line);
+  }
+  for (const line of ["use the template to get started.", "templates are in the docs.", "a contemplated/idea", "run the tests, then lint."]) {
+    assert.equal(mentions(line, "template"), false, line);
+    assert.equal(mentions(line, "tests"), false, line);
+  }
 });
 
 test("place: a settings file inside test data or an example is listed one level lower, and says why", async () => {

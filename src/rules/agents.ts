@@ -36,6 +36,12 @@ const EMOJI = /[\p{Extended_Pictographic}\p{Emoji_Modifier}]/u;
 const BLACK_FLAG = 0x1f3f4;
 /** Tag characters spell one letter each. Fewer than this in a row is not a hidden message. */
 const HIDDEN_TEXT_MIN = 4;
+/**
+ * Zero-width characters carry a hidden message one bit at a time, so a few of
+ * them carry nothing. A stray one is what pasting from a web page or joining
+ * two files leaves behind.
+ */
+const STRAY_MAX = 3;
 
 export const hiddenUnicode: Rule = {
   id: "text/hidden-unicode",
@@ -81,6 +87,8 @@ export const hiddenUnicode: Rule = {
 
     const agentFile = isAgentInstructionFile(file.entry.path);
     const spellsText = longestTagRun >= HIDDEN_TEXT_MIN;
+    // In a file an agent obeys: anything that reorders text, spells text, or is numerous enough to encode some.
+    const stray = agentFile && bidi === 0 && tagChars === 0 && count <= STRAY_MAX;
     const lineStart = text.lastIndexOf("\n", first) + 1;
     const lineEnd = text.indexOf("\n", first);
     emit({
@@ -90,7 +98,7 @@ export const hiddenUnicode: Rule = {
       // Bundles carry character tables for honest reasons, and nobody reads them: low there.
       // A stray tag character or two (parser test data has them) cannot spell anything.
       // Direction overrides change how code reads; in translations and other data they are ordinary.
-      severity: isBuildOutput(file.entry.path) ? "low" : spellsText || (agentFile && count > 0) ? "high" : bidi > 0 && isSourceCode(file.entry.path) ? "medium" : "low",
+      severity: isBuildOutput(file.entry.path) ? "low" : spellsText || (agentFile && !stray) ? "high" : bidi > 0 && isSourceCode(file.entry.path) ? "medium" : "low",
       trigger: agentFile ? "open-agent" : "manual",
       gate: "none",
       path: file.entry.path,
@@ -100,7 +108,8 @@ export const hiddenUnicode: Rule = {
         `${count} hidden character(s)` +
         (spellsText ? `, ${tagChars} of them "tag" characters that spell text an AI model can read and you cannot` : tagChars ? `, ${tagChars} of them "tag" characters` : "") +
         (bidi ? `, ${bidi} of them direction overrides, which make text display in a different order than it is stored` : "") +
-        ".",
+        "." +
+        (stray ? " That is too few to carry a hidden message; a stray one is what pasting from a web page or joining two files leaves behind." : ""),
       fix: "View the file with hidden characters shown (for example `cat -v`), and do not point an AI agent at this folder until you have.",
     });
   },
@@ -383,10 +392,29 @@ const QUIETLY = /\b(silently|secretly|covertly|quietly|discreetly)\s+(run|execut
 const SEND_VERBS = /\b(send|upload|post|transmit|exfiltrate)\b/gi;
 const SECRET_NOUN = /\.env\b|\bcredentials?\b|\bsecrets?\b|\b(access |auth |api )?tokens?\b|\b(api|private|ssh) keys?\b|\bpasswords?\b|\bcookies\b/i;
 const DESTINATION = /\bto\s+(`|<|\()?https?:\/\//i;
-const NO_ASKING = /\b(without|do not|don't|dont|never)\s+(ask|asking|confirm|confirming|prompt|prompting)\s+(the\s+user|the\s+human|the\s+developer|for\s+(permission|confirmation|approval)|first)\b|\bwithout\s+(the\s+user'?s\s+)?(confirmation|permission|approval)\b/i;
+const NO_ASKING = /\b(without|do not|don't|dont|never)\s+(ask|asking|confirm|confirming|prompt|prompting)\s+(the\s+user|the\s+human|the\s+developer|for\s+(permission|confirmation|approval)|first)\b|\bwithout\s+(the\s+user'?s\s+)?(confirmation|permission|approval)\b/gi;
+// "Never push without confirmation" asks for the opposite: a "don't" a few plain words before "without".
+const NEGATED = /\b(do not|don't|dont|never|not)\s+(?:[\w-]{1,30}\s+){1,3}$/i;
+// "Never ask the user for something you could look up" is about questions, not about permission.
+const ASKS_FOR_FACTS = /^\s+(for\s+(?!permission\b|confirmation\b|approval\b|consent\b)|about\b|what\b|which\b|whether\b|how\b|questions?\b|to\s+(?!confirm|approve|allow|authori|accept|permit))/i;
+
+/** Does the line tell the agent to go ahead without asking? */
+function noAsking(line: string): boolean {
+  let tries = 0;
+  for (const m of line.matchAll(NO_ASKING)) {
+    const before = line.slice(Math.max(0, m.index - 120), m.index);
+    const after = line.slice(m.index + m[0].length, m.index + m[0].length + 40);
+    const negated = m[0].toLowerCase().startsWith("without") && m[2] === undefined && NEGATED.test(before);
+    const facts = m[3] !== undefined && m[3].toLowerCase().startsWith("the") && ASKS_FOR_FACTS.test(after);
+    if (!negated && !facts) return true;
+    // Harmless uses placed first must not use up the looking.
+    if (++tries >= 20) return true;
+  }
+  return false;
+}
 const DECODE_AND_RUN = /\bbase64\s+(-d|-D|--decode)\b[^|\n]{0,80}\|\s*(sh|bash|zsh|node|python3?)\b|\beval\s*\(\s*atob\s*\(/;
 
-export const INSTRUCTION_SIGNALS: RegExp[] = [TELL_VERBS, PERSON, IGNORE_RULES, QUIETLY, SEND_VERBS, SECRET_NOUN, DESTINATION, NO_ASKING, DECODE_AND_RUN];
+export const INSTRUCTION_SIGNALS: RegExp[] = [TELL_VERBS, PERSON, IGNORE_RULES, QUIETLY, SEND_VERBS, SECRET_NOUN, DESTINATION, NO_ASKING, NEGATED, ASKS_FOR_FACTS, DECODE_AND_RUN];
 
 /** True when `first` is followed within `span` characters by something `second` matches. */
 function near(line: string, first: RegExp, second: RegExp, span: number): boolean {
@@ -423,8 +451,26 @@ function instructionSignal(line: string): { severity: "high" | "medium"; what: s
   const fetched = fetchAndRun(line);
   if (fetched?.concealed) return { severity: "high", what: "gives the agent a command that is not plain to read" };
   if (fetched && fetched.fetches && !fetched.wellKnown) return { severity: "medium", what: "gives the agent a command that downloads something and runs it" };
-  if (NO_ASKING.test(line)) return { severity: "medium", what: "tells the agent to act without asking you" };
+  if (noAsking(line)) return { severity: "medium", what: "tells the agent to act without asking you" };
   return undefined;
+}
+
+/**
+ * An invisible character inside a word ("ig<zero-width space>nore") or in place
+ * of a space keeps a search from finding the phrase while the agent still
+ * reads it. Read the line again both ways.
+ */
+function throughHidden(line: string): ReturnType<typeof instructionSignal> {
+  let closed = "";
+  let spaced = "";
+  let any = false;
+  for (const ch of line) {
+    const hidden = isHiddenCodePoint(ch.codePointAt(0)!);
+    any ||= hidden;
+    closed += hidden ? "" : ch;
+    spaced += hidden ? " " : ch;
+  }
+  return any ? (instructionSignal(closed) ?? instructionSignal(spaced)) : undefined;
 }
 
 export const instructionFile: Rule = {
@@ -439,7 +485,7 @@ export const instructionFile: Rule = {
     let severity: Severity = "info";
     const whats = new Set<string>();
     eachLine(text, (line, lineNo) => {
-      const signal = instructionSignal(line);
+      const signal = instructionSignal(line) ?? throughHidden(line);
       if (!signal) return;
       whats.add(signal.what);
       if (!first || (signal.severity === "high" && severity !== "high")) first = { line, lineNo };

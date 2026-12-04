@@ -7,7 +7,7 @@ const INSTALL_SCRIPTS = ["preinstall", "install", "postinstall", "prepublish", "
 
 /** Common, boring install scripts. Still reported, at low severity. */
 const WELL_KNOWN =
-  /^(husky( install)?|patch-package|(npx )?lefthook install|simple-git-hooks|node-gyp rebuild|node-gyp-build|prebuild-install( [\w=. -]{0,80})?|node-pre-gyp install( --fallback-to-build)?|prisma generate|ngcc|nuxt prepare|nuxi prepare|svelte-kit sync|is-ci \|\| husky( install)?|npx only-allow (pnpm|yarn|npm|bun)|opencollective-postinstall|tsc( -b| --build)?( -p [\w./-]{1,60})?|tshy|ts-patch install( -s)?|electron-builder install-app-deps|lerna bootstrap|pod-install)$/;
+  /^(husky( install)?|patch-package( --error-on-(warn|fail)){0,2}|(npx )?lefthook install|simple-git-hooks|node-gyp rebuild|node-gyp-build|prebuild-install( [\w=. -]{0,80})?|node-pre-gyp install( --fallback-to-build)?|prisma generate|ngcc|nuxt prepare|nuxi prepare|svelte-kit sync|is-ci \|\| husky( install)?|npx only-allow (pnpm|yarn|npm|bun)|opencollective-postinstall|tsc( -b| --build)?( -p [\w./-]{1,60})?|tshy|ts-patch install( -s)?|electron-builder install-app-deps|lerna bootstrap|pod-install)$/;
 
 /** Clearing out a build folder inside the project before building. */
 const CLEAN = /^(?:rimraf|del-cli|del|rm -rf|rm -fr)((?: [\w@][\w./@-]{0,60}){1,6})$/;
@@ -15,11 +15,14 @@ const CLEAN = /^(?:rimraf|del-cli|del|rm -rf|rm -fr)((?: [\w@][\w./@-]{0,60}){1,
 /** `npm run build` and friends: the script that really runs is another one in the same file. */
 const DELEGATES = /^(?:npm run|npm run-script|yarn run|yarn|pnpm run|pnpm|bun run)\s+([\w:.-]{1,60})$/;
 
+/** Printing a fixed message: no variables, no redirection, nothing run. */
+const ECHO = /^echo [\w@ .,:!?\/'"=+-]{0,200}$/;
+
 /** "Only in a git checkout" and "never fail the install" wrappers around a command. */
 const GIT_GUARD = /^if \[ -d \.git \]; then (.{1,200}?);? fi$/;
 const NEVER_FAIL = / ?\|\| ?(true|exit 0)$/;
 
-export const NPM_PATTERNS: RegExp[] = [WELL_KNOWN, CLEAN, DELEGATES, GIT_GUARD, NEVER_FAIL];
+export const NPM_PATTERNS: RegExp[] = [WELL_KNOWN, CLEAN, DELEGATES, ECHO, GIT_GUARD, NEVER_FAIL];
 
 const steps = (cmd: string): string[] => cmd.slice(0, 4000).split("&&").slice(0, 20).map((part) => part.trim());
 
@@ -42,7 +45,7 @@ function resolve(cmd: string, scripts: Record<string, unknown>): { parts: string
 /** Is this one step a recognised, boring command? */
 function boring(part: string): boolean {
   const s = part.slice(0, 300).replace(GIT_GUARD, "$1").trim().replace(NEVER_FAIL, "").trim();
-  if (WELL_KNOWN.test(s)) return true;
+  if (WELL_KNOWN.test(s) || ECHO.test(s)) return true;
   const clean = CLEAN.exec(s);
   return clean !== null && !clean[1].includes("..");
 }

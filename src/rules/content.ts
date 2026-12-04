@@ -138,29 +138,63 @@ const LONG_LINE = 5000;
 
 /** Punctuation that code has and an aligned comment, table border or marker does not. */
 const CODE_MARKS = /[(;=`]|\b(require|import|from|await|exec|spawn)\b/;
-/** A file with this many wide gaps is laid out in columns, not hiding one line. */
-const COLUMN_LAYOUT = 3;
+/**
+ * Words that let a line do something on its own: load a module, run text,
+ * start a program, go online. Hidden code needs at least one of them, unless
+ * all it does is call something that is in plain view.
+ */
+const DOES_SOMETHING =
+  /\b(require|eval|exec\w{0,12}|spawn\w{0,12}|fork|fetch|Function|atob|child_process|XMLHttpRequest|WebSocket|importScripts|globalThis|process|__import__|subprocess|system|popen|urlopen|socket)\b|\bimport\s*\(|https?:|\\x[0-9a-fA-F]{2}|_0x[0-9a-fA-F]{3,}/;
+/** With this many lines of it, code after a wide gap is how the file is laid out (aligned imports, deep nesting). */
+const LAYOUT_LINES = 3;
+/** How many wide gaps are looked at before the check says it stopped. */
+const MAX_GAPS = 5000;
+
+interface Offscreen {
+  /** Where the code to show starts. */
+  at: number;
+  /** True when that code can do something on its own. */
+  strong: boolean;
+  /** How many lines of the file have code after a wide gap. */
+  lines: number;
+  /** True when the file has more wide gaps than were looked at. */
+  cutShort: boolean;
+}
 
 /**
- * Index of code that follows a run of 200+ blanks on one line, or -1.
- * Text after the gap must read as code, and the file must not be one that uses
- * wide gaps as a layout (aligned imports, deep nesting in parser test data).
+ * Code that follows a run of 200+ blanks on one line. Text after the gap must
+ * read as code: an aligned comment or a table border is not this. Every gap is
+ * looked at, so harmless ones placed first do not hide a later one.
  */
-function offscreenAt(text: string): number {
+function offscreen(text: string): Offscreen | undefined {
   let run = 0;
-  let found = -1;
   let gaps = 0;
+  let found: Offscreen | undefined;
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
-    if (c === 32 || c === 9) run++;
+    if (c === 32 || c === 9) {
+      run++;
+      continue;
+    }
+    const wide = run >= OFFSCREEN_GAP && c !== 10 && c !== 13;
+    run = 0;
+    if (!wide) continue;
+    if (++gaps > MAX_GAPS) {
+      if (found) found.cutShort = true;
+      return found ?? { at: i, strong: false, lines: 0, cutShort: true };
+    }
+    let end = text.indexOf("\n", i);
+    if (end < 0 || end > i + 2000) end = Math.min(text.length, i + 2000);
+    const after = text.slice(i, end);
+    if (!CODE_MARKS.test(after)) continue;
+    const strong = DOES_SOMETHING.test(after);
+    if (!found) found = { at: i, strong, lines: 1, cutShort: false };
     else {
-      if (run >= OFFSCREEN_GAP && c !== 10 && c !== 13) {
-        if (++gaps >= COLUMN_LAYOUT) return -1;
-        let end = text.indexOf("\n", i);
-        if (end < 0 || end > i + 400) end = Math.min(text.length, i + 400);
-        if (found < 0 && CODE_MARKS.test(text.slice(i, end))) found = i;
+      found.lines++;
+      if (strong && !found.strong) {
+        found.at = i;
+        found.strong = true;
       }
-      run = 0;
     }
   }
   return found;
@@ -198,15 +232,38 @@ export const offscreenCode: Rule = {
     const common = { trigger: auto?.trigger ?? ("run" as Trigger), gate: auto?.gate ?? ("none" as Gate), path };
     const tail = auto ? ` This file is ${auto.what}.` : "";
 
-    const at = offscreenAt(text);
-    if (at >= 0) {
+    const off = offscreen(text);
+    if (off) {
+      // Code that can act on its own is high however many decoys surround it.
+      // A file where many lines carry plain code far to the right is laid out
+      // that way (aligned imports, deeply nested test data): low.
+      const layout = !off.strong && off.lines >= LAYOUT_LINES;
+      let severity: Severity = layout ? "low" : "high";
+      if (auto && !layout) severity = "critical";
+      if (off.cutShort && off.lines === 0) {
+        emit({
+          ...common,
+          title: "File has more wide gaps than this check reads",
+          severity: "medium",
+          line: lineOf(off.at),
+          why: `More than ${MAX_GAPS} lines of this file have text after hundreds of spaces. The check stopped there, so code hidden further down would not be in this report.` + tail,
+          fix: "Turn on word wrap in your editor and skim the file.",
+        });
+        return;
+      }
       emit({
         ...common,
-        title: "Code is hidden far to the right of a line",
-        severity: auto ? "critical" : "high",
-        line: lineOf(at),
-        excerpt: `[${OFFSCREEN_GAP}+ spaces] ${text.slice(at, at + 200)}`,
-        why: "This line has code after hundreds of spaces, where it stays out of view unless you scroll sideways or turn on word wrap." + tail,
+        title: layout ? "Many lines of this file keep code far to the right" : "Code is hidden far to the right of a line",
+        severity,
+        line: lineOf(off.at),
+        excerpt: `[${OFFSCREEN_GAP}+ spaces] ${text.slice(off.at, off.at + 200)}`,
+        why:
+          (layout
+            ? `${off.lines} lines of this file have code after hundreds of spaces, which is how the file is laid out rather than one line being hidden. None of that code loads a module, runs text, starts a program or goes online.`
+            : "This line has code after hundreds of spaces, where it stays out of view unless you scroll sideways or turn on word wrap." +
+              (off.strong ? " The code there can load modules, run text or start programs." : "")) +
+          (off.cutShort ? ` Only the first ${MAX_GAPS} such gaps were looked at.` : "") +
+          tail,
         fix: "Turn on word wrap in your editor and read the whole line.",
       });
       return;
@@ -251,9 +308,13 @@ export const offscreenCode: Rule = {
 const HEX_NAME = /_0x[0-9a-f]{3,}/gi;
 const EVALUATOR = /\b(eval|Function)\s*\(/g;
 // Decoding only: `.toString("base64")` encodes, and bundlers do that for source maps.
-const DECODER = /\batob\s*\(|\bfrom\s*\([^()\n]{0,200},\s*["'`]base64["'`]\s*\)|\bb64decode\b|fromCharCode|\bunescape\s*\(/;
-// eval("...") or Function("return this") with one plain string: the code is there to read.
-const PLAIN_ARGUMENT = /^\w+\s*\(\s*(?:"(?:[^"\\\n]|\\.){0,400}"|'(?:[^'\\\n]|\\.){0,400}')\s*\)/;
+// `unescape(encodeURIComponent(x))` is the old way to turn text into bytes
+// before encoding it; it gives back the text it was handed, so it hides nothing.
+const DECODER = /\batob\s*\(|\bfrom\s*\([^()\n]{0,200},\s*["'`]base64["'`]\s*\)|\bb64decode\b|fromCharCode|\bunescape\s*\((?!\s*encodeURIComponent\s*\()/;
+// eval("...") or Function("a", "return a") with nothing but plain strings and
+// numbers: the code is there to read. Also `Function()` and `Function(1, 2)`.
+const LITERAL = `(?:"(?:[^"\\\\\\n]|\\\\.){0,400}"|'(?:[^'\\\\\\n]|\\\\.){0,400}'|-?\\d[\\w.]{0,30})`;
+const PLAIN_ARGUMENT = new RegExp(`^\\w+\\s*\\(\\s*(?:${LITERAL}\\s*(?:,\\s*${LITERAL}\\s*){0,8})?\\)`);
 // A module name split in two ("child_" + "process") hides which module is loaded.
 // It only counts when the pieces spell a module that runs programs, opens
 // connections or reads files: bundlers split harmless names ('u' + 'rl') on
@@ -270,7 +331,8 @@ function assemblesModuleName(line: string): boolean {
   for (const m of line.matchAll(SPLIT_NAME)) {
     const joined = (m[2] + m[4]).replace(/^node:/, "");
     if (joined.length >= 2 && POWERFUL_MODULES.some((name) => name.startsWith(joined) || (joined.startsWith(name) && joined.length === name.length))) return true;
-    if (++tries >= 20) break;
+    // Twenty split names in one stretch of code is itself the sign; harmless ones placed first must not use up the looking.
+    if (++tries >= 20) return true;
   }
   return false;
 }
@@ -278,7 +340,7 @@ function assemblesModuleName(line: string): boolean {
 const BACKDOOR_REQUIRE = /\bprocess\s*\.\s*mainModule\s*\.\s*require\b|\bmodule\s*\.\s*constructor\s*\.\s*_load\b|\bglobalThis\s*\[\s*["'`]req/;
 const ESCAPED_TEXT = /(\\x[4-7][0-9a-fA-F]){8,}|(\\u00[4-7][0-9a-fA-F]){8,}/;
 
-export const OBFUSCATION_PATTERNS: RegExp[] = [HEX_NAME, EVALUATOR, DECODER, PLAIN_ARGUMENT, BACKDOOR_REQUIRE, ESCAPED_TEXT, CODE_WORDS, CODE_MARKS, SPLIT_NAME, LITERAL_JOIN, DECODED_NAME];
+export const OBFUSCATION_PATTERNS: RegExp[] = [HEX_NAME, EVALUATOR, DECODER, PLAIN_ARGUMENT, BACKDOOR_REQUIRE, ESCAPED_TEXT, CODE_WORDS, CODE_MARKS, DOES_SOMETHING, SPLIT_NAME, LITERAL_JOIN, DECODED_NAME];
 
 /**
  * Plain-word signs that JavaScript was written to be unreadable.
@@ -339,7 +401,8 @@ function escapedText(text: string): number {
     const codes = m[0].split("\\").filter(Boolean).map((piece) => parseInt(piece.replace(/^(x|u00)/, ""), 16));
     const counting = codes.every((code, i) => i === 0 || code === codes[i - 1] + 1);
     if (!counting) return m.index;
-    if (++tries >= 50) break;
+    // Fifty byte tables in a row is no table; decoys must not use up the looking.
+    if (++tries >= 50) return m.index;
   }
   return -1;
 }

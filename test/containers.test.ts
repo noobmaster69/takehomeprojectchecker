@@ -148,3 +148,37 @@ test("compose: a file that is not valid YAML is reported, not skipped", async ()
   const fs = await run({ "docker-compose.yml": "services:\n  a:\n   - b\n  c: [unclosed\n" });
   assert.ok(fs.some((f) => f.ruleId === "engine/rule-error"));
 });
+
+test("compose-host-access evasion: a file Docker reads but a strict parser refuses still reports its mounts", async () => {
+  // The closing quote sits at the key's own indent. Docker's parser takes it; the strict one does not.
+  const yaml = [
+    "services:",
+    "  build:",
+    "    image: example",
+    "    command: '/bin/bash -cl \"",
+    "      ./mvnw -B clean install &&",
+    "      cd testsuite",
+    "    \"'",
+    "    privileged: true",
+    "    network_mode: \"host\"",
+    "    volumes:",
+    "      - ~/.ssh:/root/.ssh:ro",
+    "      - ./src:/code",
+    "      - type: bind",
+    "        source: /var/run/docker.sock",
+    "        target: /var/run/docker.sock",
+    "",
+  ].join("\n");
+  const all = await run({ "docker-compose.yml": yaml, "README.md": "x" });
+  const found = of(all, "container/compose-host-access");
+  assert.deepEqual(found.map((f) => `${f.severity} ${f.excerpt}`).sort(), [
+    "high ~/.ssh:/root/.ssh:ro",
+    "medium /var/run/docker.sock",
+    "medium network_mode: host",
+    "medium privileged: true",
+  ]);
+  assert.ok(found.every((f) => f.why.includes("could not be parsed")));
+  assert.equal(found.find((f) => f.excerpt?.startsWith("~/.ssh"))?.line, 11);
+  // And the file is still listed as one that could not be analysed.
+  assert.equal(of(all, "engine/rule-error").length, 1);
+});

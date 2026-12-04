@@ -53,15 +53,18 @@ export function runsHiddenFile(cmd: string, ownFolders: readonly string[] = []):
   return false;
 }
 
+const PIPES_INTO = "pipes text into an interpreter";
+
 /** Things that have no business in a command that runs by itself. */
 export const SUSPICIOUS: [RegExp, string][] = [
   [/\b(curl|wget|Invoke-WebRequest|iwr)\b/i, "downloads something"],
   [/\b(node|bun|deno)\s+(-e|--eval|-p|--print)\b/, "runs inline JavaScript"],
   [/\bpython3?\s+-c\b/, "runs inline Python"],
   // One pipe, not "||", and the interpreter itself, not "node-gyp".
-  [/(?:^|[^|])\|\s*(sh|bash|zsh|node|python[\d.]{0,6})(?![-\w])/, "pipes text into an interpreter"],
+  [/(?:^|[^|])\|\s*(sh|bash|zsh|node|python[\d.]{0,6})(?![-\w])/, PIPES_INTO],
   [/\b(base64|atob|eval|fromCharCode)\b/, "decodes or evaluates hidden text"],
-  [/\b(powershell|pwsh|cmd(\.exe)?\s+\/c|osascript)\b/i, "starts a system shell"],
+  // The program itself, not a folder that carries its name ("cd src/powershell-unix").
+  [/(?<![-\w.])(powershell|pwsh|osascript)(\.exe)?(?![-\w./\\])|\bcmd(\.exe)?\s+\/c\b/i, "starts a system shell"],
   [/\bnohup\b|&\s*$|\bdisown\b|\bstart\s+\/b\b/i, "keeps running in the background"],
 ];
 
@@ -80,7 +83,7 @@ const GUARDED_REQUIRE =
  */
 export function suspicion(cmd: string, ownFolders: readonly string[] = []): string[] {
   const s = (cmd.length > MAX_COMMAND ? cmd.slice(0, MAX_COMMAND) : cmd).replace(GUARDED_REQUIRE, "node $3");
-  const out = SUSPICIOUS.filter(([c]) => c.test(s)).map(([, label]) => label);
+  const out = SUSPICIOUS.filter(([c]) => c.test(s)).map(([, label]) => label).filter((label) => label !== PIPES_INTO || pipedInto(s) !== undefined);
   if (runsHiddenFile(s, ownFolders)) out.push("runs a file from a hidden folder");
   if (cmd.length > MAX_COMMAND) out.push("is far too long to read at a glance");
   return out;
@@ -95,8 +98,9 @@ export function listWords(items: string[]): string {
 // --- downloads piped into an interpreter -------------------------------------
 
 const DOWNLOADER = /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b/gi;
+// "python3.12" is python; "node-gyp" is not node.
 const PIPE_INTO =
-  /\|\s*(?:sudo\s+(?:-[A-Za-z]+\s+)?)?(sh|bash|zsh|dash|ksh|fish|node|python[23]?|perl|ruby|php|iex|invoke-expression)\b/gi;
+  /\|\s*(?:sudo\s+(?:-[A-Za-z]+\s+)?)?(sh|bash|zsh|dash|ksh|fish|node|python[\d.]{0,6}|perl|ruby|php|iex|invoke-expression)(?![-\w])/gi;
 // The download must have an argument: "`curl`" on its own is a word in a sentence.
 const SUBSTITUTED = /(\$\(|<\(|`)\s*(curl|wget)\s+[^\s`)]/gi;
 // Shell substitution is case-sensitive, and "Python" is also a word in a sentence.
@@ -111,14 +115,107 @@ const OSASCRIPT = /\bosascript\s+-e\b/;
 const OSASCRIPT_REACH = /\b(do shell script|do script|with administrator privileges|hidden answer|password|keystroke)\b/i;
 const OSASCRIPT_NOTIFY = /\bosascript\s+-e\s+["']\s*display notification\b/;
 const DASH_E = /\s-e\s/g;
+const PLACEHOLDER = /\b(curl|wget)\s+(\.\.\.|…|<[\w -]{1,20}>)\s*\|/i;
 // The target of a Markdown link: "[NVM](https://...)" names a page, it is not part of the command.
 const MARKDOWN_LINK = /\]\(https?:\/\/[^\s)]{1,300}\)/g;
 const WINDOWS_FETCH_AND_RUN = /\bmshta(\.exe)?\s+["']?(https?:|javascript:|vbscript:)|\bcertutil(\.exe)?\s+-urlcache\b|\bbitsadmin(\.exe)?\s+\/transfer\b/i;
 const URL = /https?:\/\/[^\s"'`<>)|\\]+/gi;
 const IP_LITERAL = /^(\d{1,3}(\.\d{1,3}){3}|\[[0-9a-f:.]{2,45}\])$/i;
 
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+/** Options that put the program on the command line, per interpreter. */
+const INLINE_FLAGS: Record<string, readonly string[]> = {
+  python: ["-c"],
+  node: ["-e", "--eval", "-p", "--print", "-pe"],
+  perl: ["-e", "-E", "-ne", "-pe", "-lne", "-lpe", "-nle", "-ple", "-ane", "-lane"],
+  ruby: ["-e", "-ne", "-pe"],
+  php: ["-r"],
+};
+/** Options that take no value, so the word after them is still the script. Any other option: cannot tell. */
+const PLAIN_FLAGS: Record<string, RegExp> = {
+  shell: /^[-+][euxlivnfahbmpkt]{1,8}$|^--(login|posix|norc|noprofile|restricted|verbose)$/,
+  python: /^-[uBEsSIOqvbdx]{1,6}$/,
+  node: /^--(no-warnings|trace-warnings|enable-source-maps|harmony|(no-)?experimental-[\w-]{1,40})$|^--[\w-]{1,40}=/,
+  perl: /^-[wlTt]{1,4}$/,
+  ruby: /^-[wW]$/,
+  php: /^-[qnH]$/,
+};
+/** Ways an inline program can run the text it is handed. */
+const RUNS_INPUT =
+  /\b(exec\w{0,12}|eval\w{0,12}|compile|system|popen|subprocess|spawn\w{0,8}|child_process|__import__|importlib|pickle|marshal|runpy|ctypes|Function|vm|instance_eval|class_eval|passthru|shell_exec|proc_open|unserialize|assert|include|require_once)\b|`/;
+const SCRIPT_FILE = /^[\w.\/~@-]{1,200}\.(sh|bash|zsh|py|js|mjs|cjs|ts|mts|pl|rb|php)$/;
+
+interface Word {
+  text: string;
+  closed: boolean;
+}
+
+/** The words of a command up to the next unquoted `|`, `;`, `&`, `)` or backtick. */
+function words(rest: string): Word[] {
+  const out: Word[] = [];
+  let text = "";
+  let quote = "";
+  let started = false;
+  for (let i = 0; i < rest.length && out.length < 12; i++) {
+    const ch = rest[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      else text += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+    } else if (ch === " " || ch === "\t") {
+      if (started) out.push({ text, closed: true });
+      text = "";
+      started = false;
+    } else if (ch === "|" || ch === ";" || ch === "&" || ch === ")" || ch === "`") break;
+    else {
+      text += ch;
+      started = true;
+    }
+  }
+  if (started) out.push({ text, closed: quote === "" });
+  return out;
+}
+
+/**
+ * After `... | python3`, is the piped text the program, or only its input?
+ * It is the program unless the interpreter was given one another way: a script
+ * file to run, or an inline program that is all on this line and has no way of
+ * running what it reads (`python3 -c 'import json,sys; ...'`, `python -m json.tool`).
+ * Whatever cannot be told is counted as running it.
+ */
+export function pipedTextRuns(name: string, rest: string): boolean {
+  const n = name.toLowerCase();
+  if (n === "iex" || n === "invoke-expression") return true;
+  const lang = SHELLS.has(n) ? "shell" : n.startsWith("python") ? "python" : n;
+  const args = words(rest.slice(0, 600));
+  for (let i = 0; i < args.length; i++) {
+    const { text, closed } = args[i];
+    if (!closed) return true;
+    if (INLINE_FLAGS[lang]?.includes(text)) {
+      const program = args[i + 1];
+      return program === undefined || !program.closed || RUNS_INPUT.test(program.text);
+    }
+    if (lang === "python" && text === "-m") return args[i + 1]?.text !== "json.tool";
+    if (PLAIN_FLAGS[lang]?.test(text)) continue;
+    // The first plain word is the script to run, and the piped text is what that script reads.
+    // `sh -s`, `sh -c`, `-`, /dev/stdin, an option this does not know: the pipe may be the program.
+    return !SCRIPT_FILE.test(text) || text.startsWith("-") || text.includes("/dev/") || text.includes("/proc/");
+  }
+  return true;
+}
+
+/** The interpreter, if any, that gets its program from a pipe at or after `from`. */
+function pipedInto(line: string, from = 0): string | undefined {
+  for (const m of line.matchAll(PIPE_INTO)) {
+    if (m.index >= from && pipedTextRuns(m[1], line.slice(m.index + m[0].length))) return m[1].toLowerCase();
+  }
+  return undefined;
+}
+
 export const PIPE_PATTERNS: RegExp[] = [
-  DOWNLOADER, PIPE_INTO, SUBSTITUTED, INTERPRETER, COMMENT_LINE, IP_LITERAL, PS_EVAL, PS_FETCH, PS_NAME, PS_FLAG, OSASCRIPT, OSASCRIPT_REACH, OSASCRIPT_NOTIFY, DASH_E, MARKDOWN_LINK, WINDOWS_FETCH_AND_RUN, URL, GUARDED_REQUIRE,
+  DOWNLOADER, PIPE_INTO, RUNS_INPUT, SCRIPT_FILE, ...Object.values(PLAIN_FLAGS), SUBSTITUTED, INTERPRETER, COMMENT_LINE, IP_LITERAL, PS_EVAL, PS_FETCH, PS_NAME, PS_FLAG, OSASCRIPT, OSASCRIPT_REACH, OSASCRIPT_NOTIFY, DASH_E, PLACEHOLDER, MARKDOWN_LINK, WINDOWS_FETCH_AND_RUN, URL, GUARDED_REQUIRE,
 ];
 
 /**
@@ -137,6 +234,7 @@ const KNOWN_INSTALLERS: [host: string, pathPrefix?: string][] = [
   ["raw.githubusercontent.com", "/ohmyzsh/ohmyzsh/"], ["raw.githubusercontent.com", "/pyenv/pyenv-installer/"],
   ["raw.githubusercontent.com", "/helm/helm/"], ["raw.githubusercontent.com", "/golangci/golangci-lint/"],
   ["raw.githubusercontent.com", "/rbenv/rbenv-installer/"],
+  ["getcomposer.org", "/installer"], ["golangci-lint.run", "/install.sh"],
 ];
 
 /**
@@ -197,32 +295,44 @@ export interface PipeHit {
   throwaway?: boolean;
 }
 
+/**
+ * `[[ $(curl ...) ]]` compares what was downloaded with something; it does not
+ * run it. True when the text before a substitution ends inside a test that is
+ * still open, with no new command started since.
+ */
+function insideTest(before: string): boolean {
+  const open = Math.max(before.lastIndexOf("[[ "), before.lastIndexOf("[ "));
+  if (open < 0) return false;
+  const rest = before.slice(open);
+  return !rest.includes("]") && !rest.includes(";") && !rest.includes("&") && !rest.includes("|");
+}
+
 /** Does this one line (already cut to a sane length) fetch something and run it? */
 export function fetchAndRun(line: string): PipeHit | undefined {
   let what: string | undefined;
 
   // curl ... | sh      (the downloader must come before the pipe, on this line)
-  const downloads = [...line.matchAll(DOWNLOADER)].map((m) => m.index);
-  if (downloads.length > 0) {
-    for (const m of line.matchAll(PIPE_INTO)) {
-      if (downloads[0] < m.index) {
-        what = `downloads something and pipes it straight into ${m[1].toLowerCase()}`;
-        break;
-      }
-    }
+  const download = line.search(DOWNLOADER);
+  if (download >= 0) {
+    const into = pipedInto(line, download);
+    if (into) what = `downloads something and pipes it straight into ${into}`;
   }
   // sh -c "$(curl ...)"    bash <(curl ...)
   if (!what) {
     for (const m of line.matchAll(SUBSTITUTED)) {
-      if (INTERPRETER.test(line.slice(Math.max(0, m.index - 60), m.index))) {
+      const before = line.slice(Math.max(0, m.index - 60), m.index);
+      if (INTERPRETER.test(before) && !insideTest(before)) {
         what = "downloads something and runs it as a script";
         break;
       }
     }
   }
-  if (!what && PS_EVAL.test(line) && PS_FETCH.test(line)) what = "downloads something and runs it in PowerShell";
+  // The short names (iex, irm, iwr) are also words in keyword lists; a command joins them with a pipe, a bracket or a variable.
+  if (!what && PS_EVAL.test(line) && PS_FETCH.test(line) && /[|($]/.test(line)) what = "downloads something and runs it in PowerShell";
   if (what) {
     const addresses = [...line.replace(MARKDOWN_LINK, "] ").matchAll(URL)].map((m) => m[0]);
+    // "curl ... | sh" with dots where the address goes names the pattern; it cannot run.
+    if (addresses.length === 0 && PLACEHOLDER.test(line)) return undefined;
     return { what, wellKnown: addresses.length > 0 && addresses.every(isKnownInstaller), concealed: false, fetches: true, throwaway: addresses.some(isThrowaway) };
   }
 

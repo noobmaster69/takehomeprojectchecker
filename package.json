@@ -12,7 +12,7 @@
     "dist/takehome-check.html"
   ],
   "engines": {
-    "node": ">=24"
+    "node": ">=22.18.0"
   },
   "scripts": {
     "test": "node --test \"test/**/*.test.ts\"",

@@ -7,8 +7,12 @@
 //   node scripts/fp-run.mjs --out <folder>       where the cache, lock file and results go (default fp-results)
 //
 // Archives are downloaded and read as zips. Nothing is unpacked and nothing
-// from them is run. The first run records the commit each archive came from in
-// <out>/lock.txt; later runs fetch those same commits, so results can be compared.
+// from them is run. Each archive is fetched at the commit recorded in
+// scripts/fp-lock.txt (the commits the numbers in the README were measured on).
+// A repository with no recorded commit is fetched at its latest one, and every
+// run writes what it used to <out>/lock.txt, so results can be compared.
+//
+//   --latest    ignore the recorded commits and fetch every repository as it is today
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { scan } from "../src/core/engine.ts";
@@ -63,15 +67,20 @@ async function* projects() {
     return;
   }
   const list = (await readFile(new URL("fp-repos.txt", import.meta.url), "utf8")).split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  // The commits the published numbers were measured on ship with the script;
+  // a lock file in the output folder, from an earlier run there, wins over them.
   const lock = new Map();
-  try {
-    for (const line of (await readFile(join(out, "lock.txt"), "utf8")).split("\n")) {
-      const [repo, sha] = line.trim().split("@");
-      if (repo && sha) lock.set(repo, sha);
+  for (const source of [new URL("fp-lock.txt", import.meta.url), join(out, "lock.txt")]) {
+    try {
+      for (const line of (await readFile(source, "utf8")).split("\n")) {
+        const [repo, sha] = line.trim().split("@");
+        if (repo && /^[0-9a-f]{40}$/.test(sha ?? "")) lock.set(repo, sha);
+      }
+    } catch {
+      // no lock file there yet
     }
-  } catch {
-    // first run: no lock file yet
   }
+  if (args.includes("--latest")) lock.clear();
   for (const repo of list) {
     yield {
       name: repo,
