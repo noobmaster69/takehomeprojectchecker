@@ -11,6 +11,28 @@ There are two ways to use it, built from the same code:
 - **A single HTML page.** Drop a zip on it. Nothing is uploaded; the page cannot make a network request at all.
 - **A command-line tool.** Point it at a zip or a folder.
 
+## How it works
+
+The pictures show the page checking `orders-api-takehome.zip`, a small project that `npm run demo` builds with one inert example of most things the checker reports.
+
+**1. Open the page.** It is one file. There is nothing to install, and it works offline.
+
+<img src="docs/screenshots/1-open.png" width="720" alt="The page before a file is dropped: a heading, two sentences, and a dashed box that says “Drop a .zip here, or click to choose one”.">
+
+**2. Drop the zip you were sent, before you unpack it.** A line says how many entries were read and how many things were found. The findings follow, grouped by the moment each one would take effect.
+
+<img src="docs/screenshots/2-report.png" width="720" alt="The report for the demo project. It reads “Looked at 22 entries. 25 thing(s) would run by themselves or deserve a look.” Under “When you unpack it” are an internet shortcut that points at a program on another computer and a link that points outside the project folder. Under “When you open it in an editor” is a VS Code task that runs as soon as the folder is opened.">
+
+**3. Read each finding.** It gives the grade, the file and line, whether the tool involved asks you first, the text that was found, what would happen, and what to do about it. Characters you could not see in the file are written out, as in the second finding here.
+
+<img src="docs/screenshots/3-findings.png" width="720" alt="Two findings under “When you start an AI coding agent in it”. The first, graded critical, is a Claude Code hook that pipes a download into a shell on SessionStart. The second, graded high, is an AGENTS.md line that tells the agent to run a command and not tell the user, followed by invisible characters shown as code points.">
+
+**4. A project with nothing in it that runs by itself gets one line.** That line is not a safety verdict, and it says so.
+
+<img src="docs/screenshots/4-clean.png" width="720" alt="The page after checking the clean version of the project. It reads “Looked at 7 entries. Nothing that runs by itself was found. This is not a safety verdict: the code can still do anything once you run it.”">
+
+The command-line tool prints the same findings as text.
+
 ## What a report looks like
 
 This is the real output for the sample project that `npm run sample` builds:
@@ -362,6 +384,7 @@ npm run verify
 | `npm run demo` | Builds two archives to try the checker on, in `sample/`: a small project with one inert example of most things the checker reports, and the same project without them |
 | `npm run build` | Builds the page and the bundled command-line tool into `dist/` |
 | `node scripts/browser-check.mjs chromium` | Opens the built page in a browser, drops the sample on it, and checks the report and that no request was made |
+| `node scripts/screenshots.mjs` | Retakes the pictures in this README, in `docs/screenshots/`, from the built page and the demo archives |
 | `npm run fp` | The false-positive run over the repositories in `scripts/fp-repos.txt`, at the commits in `scripts/fp-lock.txt` |
 
 Layout:
@@ -375,6 +398,7 @@ Layout:
 | `src/cli.ts` | The command line |
 | `web/` | The page and its worker |
 | `test/` | Tests. `adversarial.ts` holds the hostile-input matrix. |
+| `docs/screenshots/` | The pictures in this README |
 
 Only `src/inputs/dir.ts` and `src/cli.ts` may use Node APIs. A test enforces that, which is what lets the same checks run inside the page.
 
